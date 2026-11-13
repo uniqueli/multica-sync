@@ -1,0 +1,29 @@
+{
+  "name": "multica-sync",
+  "version": "0.2.0",
+  "description": "Sync local AI coding sessions (Claude Code / ZCode / any markdown) to Multica issues as inert comments — never triggers agents. Cross-tool skills included.",
+  "bin": {
+    "multica-sync": "bin/multica-sync.js"
+  },
+  "files": [
+    "bin",
+    "skills",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "multica",
+    "claude-code",
+    "zcode",
+    "cursor",
+    "session",
+    "sync",
+    "agent",
+    "skill",
+    "mcp-alternative"
+  ],
+  "license": "MIT",
+  "author": "uniqueli"
+}

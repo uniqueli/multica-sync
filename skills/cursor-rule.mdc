@@ -1,0 +1,25 @@
+---
+description: 把当前对话同步到 Multica issue（纯记录，不触发 agent）
+globs:
+alwaysApply: false
+---
+
+# multica-sync（Cursor 用法）
+
+Cursor 的会话无法被外部工具直接读取，所以流程是：**先把对话整理成 markdown 存盘，再用 multica-sync 上传**。
+
+当用户要求"同步到 multica / 上传会话"时：
+
+1. 把本次对话整理为 markdown（用户请求 → 你的处理 → 结论/改动清单），写入临时文件，
+   例如 `/tmp/cursor-session.md`
+2. 执行：
+
+```bash
+multica-sync push --file /tmp/cursor-session.md --title <一句话主题> --dry-run
+multica-sync push --file /tmp/cursor-session.md --title <一句话主题>
+```
+
+说明：
+- 不指定 `--issue` 时自动创建 `[sync]` 前缀的纯记录 issue；同目录复用
+- 工具会拒绝向 agent 认领/订阅的 issue 发布，并清洗 @mention，不会误触发 agent
+- 前置：`npm i -g multica-sync`（或 `npx multica-sync`），且已 `multica login`
