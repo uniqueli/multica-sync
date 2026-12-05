@@ -1,93 +1,227 @@
 #!/usr/bin/env node
 /**
- * multica-sync — 把本地 AI 编码会话同步到 Multica issue（纯记录，不触发 agent）
+ * multica-sync — 把本地 AI 编码会话 / 聊天记录同步到 Multica issue（纯记录，不触发 agent）
  *
  * 用法:
- *   multica-sync push [--tool auto|claude|zcode|file] [--file PATH] [--session ID]
- *                     [--issue ID] [--title T] [--summary-only] [--dry-run]
- *   multica-sync status
- *   multica-sync link <issue-id> | unlink
- *   multica-sync init          # 为检测到的工具安装 skill (claude/zcode/cursor)
+ *   multica-sync push [--session ID | --file PATH | --latest] [--issue ID] [--parent COMMENT-ID]
+ *                     [--title T] [--project ID] [--summary-only] [--no-tool-results]
+ *                     [--tool-result-chars N] [--inline] [--own-run] [--dry-run] [--yes]
+ *   multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode]
+ *   multica-sync status | link <issue-id> | unlink | init | help [push] | version
  */
 'use strict';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const readline = require('readline');
 const { execFileSync } = require('child_process');
 
+const VERSION = '1.0.0';
 const ZWSP = '\u200b'; // 零宽空格：打断 @mention，防止误触发 agent
-const INLINE_LIMIT = 6000; // 超过则正文放摘要、全文走附件
+const INLINE_LIMIT = 6000; // 超过则摘要+附件（附件失败自动回退内联）
 const STATE_DIR = path.join(os.homedir(), '.multica-sync');
-const LINKS = path.join(STATE_DIR, 'links.json');
+const LINKS = path.join(STATE_DIR, 'links.json'); // 与 v0.2.0 是同一个文件，已有的目录绑定直接沿用
+const TITLE_PREFIX = '[sync] ';
 
-// ---------- 工具函数 ----------
 const die = (msg) => { console.error('✗ ' + msg); process.exit(1); };
 const info = (msg) => console.log(msg);
 
-function run(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts });
+// ---------- CLI 调用 ----------
+function multicaBin() { return process.env.MULTICA_CLI_PATH || 'multica'; }
+function run(cmd, args) {
+  return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
-function multica(args, opts = {}) {
-  try { return run('multica', args, opts); }
-  catch (e) { die(`multica ${args.join(' ')} 失败: ${String(e.stderr || e.message).slice(0, 300)}`); }
+function multicaTry(args) {
+  try { return { ok: true, out: run(multicaBin(), args) }; }
+  catch (e) { return { ok: false, msg: String((e && e.stderr) || e.message || e).slice(0, 400) }; }
 }
+function multica(args) {
+  const r = multicaTry(args);
+  if (!r.ok) die(`multica ${args.join(' ')} 失败:\n  ${r.msg}`);
+  return r.out;
+}
+
 function loadLinks() { try { return JSON.parse(fs.readFileSync(LINKS, 'utf8')); } catch { return {}; } }
 function saveLinks(l) { fs.mkdirSync(STATE_DIR, { recursive: true }); fs.writeFileSync(LINKS, JSON.stringify(l, null, 2)); }
 const cwdKey = () => process.cwd();
 
 function cleanMentions(text) {
-  // @提及 → @​提及 (零宽空格打断)，Multica 不再识别为 mention
-  return text.replace(/@([A-Za-z0-9_\u4e00-\u9fa5.-]{2,})/g, `@${ZWSP}$1`);
-}
-function formatResult(t, chars) {
-  if (t.isError) {
-    const body = String(t.result || '(无输出)').slice(0, 2000);
-    return body.split('\n').map(l => `>   ↳ ${l}`).join('\n') + '\n';
-  }
-  const one = String(t.result || '').replace(/\s+/g, ' ').trim().slice(0, chars);
-  return one ? `>   ↳ ${one}\n` : '';
+  return String(text)
+    // 链接式提及 [@名字](mention://agent/<id>)：平台按链接目标识别提及，去掉目标只留文字
+    .replace(/\[((?:\\.|[^\]\\])*)\]\(\s*mention:\/\/[^)\s]*\s*\)/gi, '$1')
+    // 不在链接语法里的 mention:// 地址：打断协议名
+    .replace(/mention:\/\/\S*/gi, (m) => `mention:${ZWSP}//${m.slice('mention://'.length)}`)
+    // @提及 → @<零宽空格>提及，Multica 不再识别为 mention
+    .replace(/@([A-Za-z0-9_\u4e00-\u9fa5.-]{2,})/g, `@${ZWSP}$1`);
 }
 function stripTags(s) { return String(s || '').replace(/<[^>]+>/g, ''); }
 function firstLine(s, n = 60) { return (s || '').replace(/\s+/g, ' ').trim().slice(0, n); }
 
 // ---------- 会话发现 ----------
-function findClaudeSession(sessionId) {
-  const dir = path.join(os.homedir(), '.claude', 'projects');
-  if (!fs.existsSync(dir)) return null;
-  // 项目目录 = cwd 编码（/ → -）；找不到精确目录时全量找该 sessionId
-  const encoded = process.cwd().replace(/\//g, '-');
-  let files = [];
-  const projDir = path.join(dir, encoded);
-  if (fs.existsSync(projDir)) files = fs.readdirSync(projDir).filter(f => f.endsWith('.jsonl')).map(f => path.join(projDir, f));
-  if (sessionId) {
-    const hit = (files.length ? files : getAllJsonl(dir)).find(f => path.basename(f).startsWith(sessionId));
-    return hit || null;
-  }
-  if (!files.length) return null;
-  return files.map(f => ({ f, m: fs.statSync(f).mtimeMs })).sort((a, b) => b.m - a.m)[0].f;
-}
-function getAllJsonl(dir) {
+// Claude Code 的项目目录名 = cwd 里所有非字母数字字符（含 "." "_"）替换成 "-"，
+// 与 ~/.claude/projects 下的真实目录名逐一核对过。只替换斜杠的话，路径里带句点的目录都找不到。
+function claudeProjectDir(cwd) { return path.join(os.homedir(), '.claude', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-')); }
+function jsonlIn(dir) { return fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).map(f => path.join(dir, f)) : []; }
+function allClaudeJsonl() {
+  const root = path.join(os.homedir(), '.claude', 'projects');
+  if (!fs.existsSync(root)) return [];
   const out = [];
-  for (const d of fs.readdirSync(dir)) {
-    const p = path.join(dir, d);
-    if (fs.statSync(p).isDirectory()) for (const f of fs.readdirSync(p)) if (f.endsWith('.jsonl')) out.push(path.join(p, f));
+  for (const d of fs.readdirSync(root)) {
+    const p = path.join(root, d);
+    try { if (fs.statSync(p).isDirectory()) out.push(...jsonlIn(p)); } catch { /* 读不了的目录跳过 */ }
   }
   return out;
 }
-function findZcodeSession(sessionId) {
+// 当前项目目录下的 claude 会话；all 为真时是全盘
+function findClaudeSessionFiles(sessionId, all) {
+  const local = jsonlIn(claudeProjectDir(process.cwd()));
+  if (sessionId) {
+    // 先在当前项目目录里找，找不到再全盘（按文件名前缀匹配）
+    const pool = local.length ? local.concat(allClaudeJsonl().filter(f => !local.includes(f))) : allClaudeJsonl();
+    const hit = pool.find(f => path.basename(f).startsWith(sessionId));
+    return hit ? [hit] : [];
+  }
+  return all ? allClaudeJsonl() : local;
+}
+function zcodeRolloutFiles() {
   const dir = path.join(os.homedir(), '.zcode', 'cli', 'rollout');
-  if (!fs.existsSync(dir)) return null;
-  let files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl') && !f.includes('subagent')).map(f => path.join(dir, f));
-  if (sessionId) { const hit = files.find(f => path.basename(f).includes(sessionId)); return hit || null; }
-  if (!files.length) return null;
-  return files.map(f => ({ f, m: fs.statSync(f).mtimeMs })).sort((a, b) => b.m - a.m)[0].f;
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).map(f => path.join(dir, f));
+}
+// zcode 的 rollout 是一个平铺目录，不按项目分，只能全盘找；子 agent 的会话不是同步对象
+function findZcodeSessionFiles(sessionId) {
+  const files = zcodeRolloutFiles().filter(f => !path.basename(f).includes('subagent'));
+  if (sessionId) { const hit = files.find(f => path.basename(f).includes(sessionId)); return hit ? [hit] : []; }
+  return files;
+}
+
+// 只读文件开头找预览：按块读、只解析完整的行、找到即停。
+// zcode 会话的一行是一次请求的完整快照，首行就有几百 KB，按固定字节数截断会解析失败、预览恒为空。
+function previewFrom(file, extract) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const CHUNK = 256 * 1024, LIMIT = 16 * 1024 * 1024;
+    let pending = Buffer.alloc(0), read = 0;
+    const firstHit = (buf) => {
+      for (const line of buf.toString('utf8').split('\n')) { const hit = extract(line); if (hit) return hit; }
+      return '';
+    };
+    while (read < LIMIT) {
+      const buf = Buffer.alloc(CHUNK);
+      const n = fs.readSync(fd, buf, 0, CHUNK, null);
+      read += n;
+      pending = Buffer.concat([pending, buf.subarray(0, n)]);
+      if (n === 0) return firstHit(pending); // 文件尾：剩下的就是最后一行
+      const lastNl = pending.lastIndexOf(0x0a);
+      if (lastNl < 0) continue; // 这一行还没读完
+      const hit = firstHit(pending.subarray(0, lastNl));
+      if (hit) return hit;
+      pending = pending.subarray(lastNl + 1);
+    }
+    return '';
+  } finally { fs.closeSync(fd); }
+}
+const parseLine = (line) => { try { return JSON.parse(line); } catch { return null; } };
+function claudePreview(file) {
+  return previewFrom(file, (line) => {
+    const d = parseLine(line);
+    if (!d || d.type !== 'user' || d.isSidechain || d.isCompactSummary) return '';
+    const c = d.message && d.message.content;
+    const text = typeof c === 'string' ? c : (Array.isArray(c) ? c.filter(b => b.type === 'text').map(b => b.text).join('') : '');
+    const t = String(text).trim();
+    return t && !t.startsWith('<') && !/^You are running/.test(t) && !isContinuation(t) && !isSkillNotice(t) ? t : '';
+  });
+}
+// zcode 消息的纯文本：content 是字符串，或 [{ type: 'text', text }] 这样的块数组
+function zcodeText(c) {
+  if (typeof c === 'string') return c;
+  if (!Array.isArray(c)) return '';
+  return c.filter(b => typeof b === 'string' || (b && (b.type || '') === 'text')).map(b => typeof b === 'string' ? b : (b.text || '')).join('');
+}
+// 用户消息的正文：去掉系统提醒块（提醒后面常常跟着用户真正输入的话）；
+// 剩下的部分仍是 XML 包裹（命令输出、后台任务通知之类）的，不算用户输入
+function zcodeUserText(m) {
+  const t = zcodeText(m.content).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  return t && !t.startsWith('<') ? t : '';
+}
+// 上下文被压缩后，系统把它生成的摘要作为一条 user 消息放进新的上下文（Claude Code 还会给这条消息标 isCompactSummary）。
+// 它不是用户说的话：单独成节，不计入提问
+const isContinuation = (text) => /^This session is being continued from a previous conversation/.test(String(text));
+// 压缩请求里系统注入的指令：它排在对话末尾、角色是 user，但不是用户说的话
+const isCompactionPrompt = (text) => /^CRITICAL: Respond with TEXT ONLY\. Do NOT call any tools\.[\s\S]*<summary>/.test(String(text));
+// Claude Code 加载 skill 时会把 "Base directory for this skill: …" 作为一条 user 消息写进记录，它不是用户说的话
+const isSkillNotice = (text) => /^Base directory for this skill:/.test(String(text));
+function zcodePreview(file) {
+  // 按顺序找窗口里第一条真实的用户提问
+  return previewFrom(file, (line) => {
+    const d = parseLine(line);
+    const msgs = (d && d.request && Array.isArray(d.request.messages)) ? d.request.messages : [];
+    for (const m of msgs) {
+      if (!m || m.role !== 'user') continue;
+      const t = zcodeUserText(m);
+      if (t && !isContinuation(t) && !isCompactionPrompt(t)) return t;
+    }
+    return '';
+  });
+}
+// ZCode / Claude Code 执行命令时会把当前会话 id 放进环境变量，有它就不用靠预览去猜
+function envSession() {
+  for (const name of ['ZCODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID']) {
+    if (process.env[name]) return { name, id: process.env[name] };
+  }
+  return null;
+}
+function describeSession(c) {
+  const prev = c.tool === 'claude' ? claudePreview(c.f) : zcodePreview(c.f);
+  // zcode 的文件名带 model-io- 前缀；列表里显示与预览头部一致的会话 id，它也能直接传给 --session
+  const id = path.basename(c.f, '.jsonl').replace(/^model-io-/, '');
+  const env = envSession();
+  return `${id}  [${c.tool}] ${fs.statSync(c.f).mtime.toLocaleString('zh-CN')}${env && id.includes(env.id) ? '  ← 当前会话' : ''}\n    ${firstLine(prev, 80) || '(最近一段里没有用户提问)'}`;
+}
+// claude（当前项目目录或全盘）+ zcode（全盘），按修改时间倒序
+function listCandidates(o) {
+  const tool = o.tool && o.tool !== 'auto' ? o.tool : null;
+  let cands = [];
+  if (tool !== 'zcode') cands = cands.concat(findClaudeSessionFiles(null, o.all).map(f => ({ f, tool: 'claude' })));
+  if (tool !== 'claude') cands = cands.concat(findZcodeSessionFiles(null).map(f => ({ f, tool: 'zcode' })));
+  return cands.sort((a, b) => fs.statSync(b.f).mtimeMs - fs.statSync(a.f).mtimeMs);
+}
+function pickSession(o) {
+  const tool = o.tool && o.tool !== 'auto' ? o.tool : null;
+  // 显式的 --session 最优先；其次是环境变量里的当前会话（--latest 是显式选择，也排在它前面）
+  const wanted = o.session ? { id: o.session } : (o.latest ? null : envSession());
+  if (wanted) {
+    let hit = null;
+    if (tool !== 'zcode') { const a = findClaudeSessionFiles(wanted.id, true); if (a.length) hit = { f: a[0], tool: 'claude' }; }
+    if (!hit && tool !== 'claude') { const b = findZcodeSessionFiles(wanted.id); if (b.length) hit = { f: b[0], tool: 'zcode' }; }
+    if (hit) {
+      if (wanted.name) info(`🔎 已按环境变量 ${wanted.name} 选中当前会话 ${wanted.id}`);
+      return hit;
+    }
+    if (o.session) die(`未找到会话 ${o.session}（claude 全盘 + zcode 全盘）`);
+    if (wanted.name && zcodeRolloutFiles().some(f => path.basename(f).includes(wanted.id))) {
+      // 被派来代做同步的子 agent 也带着会话环境变量，但值是它自己的会话：明说，再退回按候选选择
+      info(`ℹ 环境变量 ${wanted.name} 指向的是子 agent 会话（${wanted.id}），它不是同步对象；请用 --session 指定要同步的会话，或按候选列表选择`);
+    } else {
+      // 环境变量明确指定了当前会话，找不到就是找不到，不能悄悄换成别的会话。
+      // ZCode 会在会话文件变大后重写它，期间文件短暂不存在，所以提示稍后重试
+      die(`环境变量 ${wanted.name} 指向的会话 ${wanted.id} 没有找到。ZCode 可能正在重写会话文件，稍等后原样重试；仍不行再运行 multica-sync sessions 查看现有会话`);
+    }
+  }
+  const cands = listCandidates(o);
+  if (!cands.length) die('未找到会话。在项目目录里运行，或 multica-sync sessions 查看，或 --file 指定文件。');
+  if (cands.length > 1 && !o.latest) {
+    info(`找到 ${cands.length} 个候选会话，为避免选错请显式指定（--session <id>，或 --latest 取最新后先用 --dry-run 核对）:`);
+    for (const c of cands.slice(0, 8)) info(describeSession(c));
+    die('（完整列表: multica-sync sessions）');
+  }
+  return cands[0];
 }
 
 // ---------- 渲染器 ----------
 function renderClaude(file) {
   const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
   const turns = [];
-  // pass1: 收集 tool_use_id -> {text,isError}
   const results = {};
   for (const line of lines) {
     let d0; try { d0 = JSON.parse(line); } catch { continue; }
@@ -108,7 +242,7 @@ function renderClaude(file) {
     const blocks = Array.isArray(msg.content) ? msg.content : [{ type: 'text', text: String(msg.content || '') }];
     if (d.type === 'user') {
       const texts = blocks.filter(b => b.type === 'text').map(b => b.text || '').join('').trim();
-      if (texts) turns.push({ role: 'user', text: texts }); // 纯 tool_result 的 user 行跳过
+      if (texts && !isSkillNotice(texts)) turns.push(d.isCompactSummary || isContinuation(texts) ? { role: 'summary', text: texts } : { role: 'user', text: texts });
     } else if (d.type === 'assistant') {
       for (const b of blocks) {
         if (b.type === 'text' && (b.text || '').trim()) turns.push({ role: 'assistant', text: b.text.trim() });
@@ -121,68 +255,127 @@ function renderClaude(file) {
   }
   return { tool: 'claude', turns, sessionId: (lines[0] && JSON.parse(lines[0]).sessionId) || path.basename(file) };
 }
+// zcode 的每条记录只带一段消息窗口（tail 是最近 64 条，delta 是新增的几条，full 是到目前为止的全部），
+// messageOffset 是窗口在整个上下文里的起点。按"绝对序号 = messageOffset + 下标"归并：文件里出现过的消息都能拼回来，
+// 也不会因为只看每条记录的最后一条用户消息，就把排在系统通知前面的提问丢掉。
+//
+// 归并要按"代"分开。上下文被压缩后 ZCode 把序号清零重来（full 窗口从 0 开始），压缩前后的记录不能放进同一个
+// 序号空间，否则序号更小的压缩后消息会排到压缩前的前面。一代之内，窗口末尾的序号（messageCount）只增不减：
+//   - 不变：同一段对话被重发，或末尾被改写（压缩请求会在窗口末尾插入指令），不另起一代
+//   - 变小：要么是序号重新开始（与已有消息对不上），要么是同一对话里回退重发（重叠的部分完全相同，比如重新生成）
+// 回退重发不另起一代，撤回点之后的消息和回复作废。各代按时间顺序拼接。
+// 文件本身只保留最近若干条记录，所以长会话只能拼出最近一段，coverage 记录这一段的范围。
 function renderZcode(file) {
   const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
-  const turns = [];
   let sessionId = path.basename(file);
-  // pass1: 收集 toolCallId -> {text,isError} (role:tool 消息, tail 重复取首个)
-  const results = {};
-  for (const line of lines) {
-    let d0; try { d0 = JSON.parse(line); } catch { continue; }
-    for (const m of ((d0.request || {}).messages) || []) {
-      if (m.role !== 'tool' || !m.toolCallId || results[m.toolCallId]) continue;
-      let text = '';
-      if (typeof m.content === 'string') text = m.content;
-      else if (Array.isArray(m.content)) text = m.content.map(x => typeof x === 'string' ? x : (x.type === 'text' ? x.text : (x.type === 'image' ? '[图片]' : ''))).join('');
-      results[m.toolCallId] = { text: String(text), isError: String(m.isError).toLowerCase() === 'true' };
-    }
-  }
+  const epochs = [];
+  const sameMessage = (a, b) => a.role === b.role && JSON.stringify([a.content, a.toolCalls || null, a.toolCallId || null]) === JSON.stringify([b.content, b.toolCalls || null, b.toolCallId || null]);
   for (const line of lines) {
     let d; try { d = JSON.parse(line); } catch { continue; }
     if (d.sessionId) sessionId = d.sessionId;
-    const reqMsgs = (d.request && d.request.messages) || [];
-    // 取本条 request 的最后一条 user 消息（tail 视图，逐轮推进）
-    for (let i = reqMsgs.length - 1; i >= 0; i--) {
-      const m = reqMsgs[i];
-      if (m.role !== 'user') continue;
-      const c = typeof m.content === 'string' ? m.content
-        : (Array.isArray(m.content) ? m.content.filter(b => (b.type || '') === 'text' || typeof b === 'string').map(b => typeof b === 'string' ? b : b.text).join('') : '');
-      const t = String(c || '').trim();
-      if (t && !t.startsWith('<')) { turns.push({ role: 'user', text: t }); } // 跳过系统注入的 XML 包裹
-      break;
+    const req = d.request || {};
+    if (!Array.isArray(req.messages)) continue;
+    const offset = Number.isInteger(req.messageOffset) ? req.messageOffset : 0;
+    const count = Number.isInteger(req.messageCount) ? req.messageCount : null;
+    let ep = epochs[epochs.length - 1];
+    if (ep && count !== null && ep.maxCount !== null && count <= ep.maxCount) {
+      let rewound = count === ep.maxCount, overlap = 0, mismatch = false;
+      if (!rewound) {
+        req.messages.forEach((m, i) => {
+          const prev = ep.byIndex.get(offset + i);
+          if (prev === undefined) return;
+          overlap++;
+          if (!sameMessage(prev, m)) mismatch = true;
+        });
+        rewound = overlap > 0 && !mismatch;
+      }
+      if (rewound) {
+        for (const k of [...ep.byIndex.keys()]) if (k >= count) ep.byIndex.delete(k);
+        ep.responses = ep.responses.filter(r => r.index < count);
+      } else ep = null;
     }
-    const resp = d.response || {};
-    if ((resp.text || '').trim()) turns.push({ role: 'assistant', text: resp.text.trim() });
-    for (const tc of resp.toolCalls || []) {
-      const name = (tc.function && tc.function.name) || tc.name || 'tool';
-      const r = results[tc.id];
-      turns.push({ role: 'tool', text: `🔧 ${name}(${firstLine(JSON.stringify((tc.function && tc.function.arguments) || tc.arguments || tc.input || {}), 80)})`, result: r ? r.text : undefined, isError: r ? r.isError : false });
+    if (!ep) { ep = { byIndex: new Map(), responses: [], tailResponse: null, first: null, maxCount: null }; epochs.push(ep); }
+    if (count !== null) ep.maxCount = ep.maxCount === null ? count : Math.max(ep.maxCount, count);
+    if (ep.first === null || offset < ep.first) ep.first = offset;
+    req.messages.forEach((m, i) => ep.byIndex.set(offset + i, m));
+    // 每条记录的回复及其绝对序号；通常已经出现在下一条记录的窗口里
+    if (count !== null) ep.responses.push({ index: count, response: d.response || {} });
+    else ep.tailResponse = d.response || {}; // 没有序号信息的旧格式：回复只能接在最后
+  }
+  const results = new Map(); // toolCallId -> { text, isError }
+  for (const ep of epochs) for (const m of ep.byIndex.values()) {
+    if (m && m.role === 'tool' && m.toolCallId && !results.has(m.toolCallId)) {
+      results.set(m.toolCallId, { text: zcodeText(m.content), isError: m.isError === true || String(m.isError).toLowerCase() === 'true' });
     }
   }
-  // 去重：request.tail 会导致同一条 user 消息在多条记录里重复出现
-  const seen = new Set(); const dedup = [];
-  for (const t of turns) {
-    if (t.role === 'user') { if (seen.has(t.text)) continue; seen.add(t.text); }
-    dedup.push(t);
+  const turns = [];
+  const addAssistant = (text, toolCalls) => {
+    if ((text || '').trim()) turns.push({ role: 'assistant', text: text.trim() });
+    for (const tc of toolCalls || []) {
+      const r = results.get(tc.id);
+      turns.push({ role: 'tool', text: `🔧 ${tc.name}(${firstLine(JSON.stringify(tc.input || {}), 80)})`, result: r ? r.text : undefined, isError: r ? r.isError : false });
+    }
+  };
+  epochs.forEach((ep, i) => {
+    if (i < epochs.length - 1) {
+      // 压缩请求的回复是模型应系统要求写的摘要，不是对用户说的话；它的正文已经作为下一代的"上下文摘要"出现
+      ep.responses = ep.responses.filter(r => !/<summary>[\s\S]*<\/summary>/.test(r.response.text || ''));
+    }
+    for (const { index, response } of ep.responses) {
+      const text = response.text || '';
+      if (!ep.byIndex.has(index) && (text.trim() || (response.toolCalls || []).length)) {
+        ep.byIndex.set(index, { role: 'assistant', content: text ? [{ type: 'text', text }] : [], toolCalls: response.toolCalls || [] });
+      }
+    }
+    for (const index of [...ep.byIndex.keys()].sort((a, b) => a - b)) {
+      const m = ep.byIndex.get(index);
+      if (!m) continue;
+      if (m.role === 'user') {
+        const t = zcodeUserText(m);
+        if (!t || isCompactionPrompt(t)) continue;
+        turns.push(isContinuation(t) ? { role: 'summary', text: t } : { role: 'user', text: t });
+      } else if (m.role === 'assistant') addAssistant(zcodeText(m.content), m.toolCalls);
+    }
+    if (ep.tailResponse) addAssistant(ep.tailResponse.text, ep.tailResponse.toolCalls);
+  });
+  const ranges = epochs.map((ep) => {
+    const indexes = [...ep.byIndex.keys()];
+    return indexes.length ? `${ep.first + 1}–${Math.max(...indexes) + 1}` : null;
+  }).filter(Boolean);
+  let coverage = null;
+  if (ranges.length && epochs[0].first > 0) {
+    coverage = ranges.length === 1
+      ? `第 ${ranges[0]} 条消息`
+      : ranges.map((r, i) => `${i === 0 ? '压缩前' : '压缩后'}第 ${r} 条`).join('、') + '消息';
   }
-  return { tool: 'zcode', turns: dedup, sessionId };
+  return { tool: 'zcode', turns, sessionId, coverage };
+}
+function formatResult(t, chars) {
+  if (t.isError) {
+    const body = String(t.result || '(无输出)').slice(0, 2000);
+    return body.split('\n').map(l => `>   ↳ ${l}`).join('\n') + '\n';
+  }
+  const one = String(t.result || '').replace(/\s+/g, ' ').trim().slice(0, chars);
+  return one ? `>   ↳ ${one}\n` : '';
 }
 function renderMarkdown(sess, { summaryOnly, toolResults = true, toolResultChars = 300 }) {
   const users = sess.turns.filter(t => t.role === 'user');
   const tools = sess.turns.filter(t => t.role === 'tool');
   const toolNames = [...new Set(tools.map(t => t.text.slice(2, t.text.indexOf('('))))];
   const head = [
-    `**会话同步** · 工具: ${sess.tool} · ${new Date().toLocaleString('zh-CN')}`,
+    `**会话同步** · 工具: ${sess.tool} · 同步于 ${new Date().toLocaleString('zh-CN')}`,
     '',
     `- 会话: \`${sess.sessionId}\``,
     `- 轮次: ${users.length} 次提问 / ${sess.turns.filter(t => t.role === 'assistant').length} 次回复`,
     tools.length ? `- 工具调用: ${tools.length} 次 (${toolNames.slice(0, 6).join(', ')}${toolNames.length > 6 ? '…' : ''})` : '',
     `- 首个请求: ${firstLine(stripTags(users[0] && users[0].text), 80) || '(空)'}`,
+    sess.coverage ? `- 覆盖范围: ${sess.coverage}（会话文件只保留最近一段，更早的内容${sess.turns.some(t => t.role === 'summary') ? '见“上下文摘要”' : '不在其中'}）` : '',
     ''
   ].filter(x => x !== undefined).join('\n');
   if (summaryOnly) return head + '\n*(仅摘要模式，未附完整会话)*\n';
   const body = sess.turns.map(t => {
     if (t.role === 'user') return `\n### 🧑 用户\n\n${t.text}\n`;
+    if (t.role === 'summary') return `\n### 📎 上下文摘要\n\n*（上下文被压缩时由系统生成，概括了此前的对话）*\n\n${t.text}\n`;
     if (t.role === 'assistant') return `\n### 🤖 ${sess.tool === 'zcode' ? 'ZCode' : 'Claude'}\n\n${t.text}\n`;
     let out = `\n> ${t.text}\n`;
     if (toolResults && t.result !== undefined) out += formatResult(t, toolResultChars);
@@ -192,115 +385,273 @@ function renderMarkdown(sess, { summaryOnly, toolResults = true, toolResultChars
 }
 
 // ---------- Multica 安全检查 ----------
-function issueSafety(issueId) {
-  const detail = JSON.parse(multica(['issue', 'get', issueId, '--output', 'json']));
-  const assignee = detail.assignee || detail.data?.assignee;
-  if (assignee && (assignee.type === 'agent' || assignee.kind === 'agent')) {
-    die(`issue ${issueId} 的 assignee 是 agent (${assignee.name || assignee.id})，评论会触发它。先 \`multica issue assign ${issueId} <你的名字> --no-start\` 或换一个 issue。`);
-  }
-  const subs = JSON.parse(multica(['issue', 'subscriber', 'list', issueId, '--output', 'json']));
-  const list = Array.isArray(subs) ? subs : (subs.subscribers || subs.data || []);
-  const agents = list.filter(s => (s.type || s.kind) === 'agent');
-  if (agents.length) {
-    die(`issue ${issueId} 有 agent 订阅者: ${agents.map(a => a.name || a.id).join(', ')}，评论会触发。先 \`multica issue subscriber remove ${issueId} <agent名>\`（请确认队友意图）。`);
-  }
-  return true;
+// 字段取自 multica 0.14.0 的真实返回：issue 是扁平的 assignee_type / assignee_id（没有嵌套的 assignee 对象），
+// 订阅者是 { user_type, user_id }。agent 认领或跑过 run 的 issue 上会自动挂着 agent 订阅者。
+// agent 的 assignee_id、run 记录的 agent_id、订阅者的 user_id 是同一个 id。
+// 读不到时返回 { error }，由调用方决定是中断发布还是只在预览里提示
+function readIssueAgents(issueId) {
+  const g = multicaTry(['issue', 'get', issueId, '--output', 'json']);
+  const parsed = g.ok ? parseLine(g.out) : null;
+  if (!parsed || typeof parsed !== 'object') return { error: `读取 issue ${issueId} 失败，检查 --issue 是否正确。` };
+  const detail = parsed.data || parsed;
+  // 查不到订阅者就无法确认安全：拒绝，而不是放行
+  const r = multicaTry(['issue', 'subscriber', 'list', issueId, '--output', 'json']);
+  if (!r.ok) return { error: `无法确认 issue ${issueId} 的订阅者（${firstLine(r.msg, 120)}）。为避免触发 agent，不能向它发布。` };
+  const subs = parseLine(r.out);
+  const list = Array.isArray(subs) ? subs : (subs && (subs.subscribers || subs.data));
+  if (!Array.isArray(list)) return { error: `无法确认 issue ${issueId} 的订阅者（返回格式无法识别）。为避免触发 agent，不能向它发布。` };
+  const agentSubscribers = list.filter(s => (s.user_type || s.type || s.kind || s.subscriber_type) === 'agent');
+  return { assigneeType: detail.assignee_type, assigneeId: detail.assignee_id, agentSubscribers };
 }
-function createIssue(title) {
-  const out = multica(['issue', 'create', '--title', cleanMentions(title), '--allow-duplicate', '--output', 'json']);
-  const d = JSON.parse(out);
-  const id = d.id || d.data?.id || d.ID;
+// 当前进程在 Multica agent run 内时的任务 id。daemon 的说明是注入 MULTICA_TASK_ID；但桌面版的 run 里实测只有
+// MULTICA_TASK_ENV_FILE——一个 JSON 文件 {"active":true,"env":{"MULTICA_TASK_ID":…,"MULTICA_TOKEN":…}}，任务结束后
+// 被清成 {"active":false}。环境变量没有时就从这个文件里取；只取任务 id，文件里的令牌不输出也不用
+function taskId() {
+  if (process.env.MULTICA_TASK_ID) return process.env.MULTICA_TASK_ID;
+  const f = process.env.MULTICA_TASK_ENV_FILE;
+  if (!f) return '';
+  try {
+    const d = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const id = d && d.env && d.env.MULTICA_TASK_ID;
+    return d && d.active !== false && typeof id === 'string' ? id : '';
+  } catch { return ''; }
+}
+// 当前进程若在 Multica agent run 内，返回它在 issue runs 里对应的记录
+function currentRun(issueId) {
+  const id = taskId();
+  if (!id) return { taskId: id, run: null };
+  const r = multicaTry(['issue', 'runs', issueId, '--active', '--output', 'json']);
+  if (!r.ok) return { taskId: id, run: null };
+  const d = parseLine(r.out);
+  const runs = Array.isArray(d) ? d : ((d && (d.runs || d.data)) || []);
+  return { taskId: id, run: runs.find(x => x && x.id === id) || null };
+}
+// 返回发布会被拒绝的原因，可以发布时返回 null。
+// ownRun（--own-run）：允许 run 里的 agent 把记录发到自己这个 issue 上，但只放行"它是该 issue 上唯一的 agent"
+function safetyRefusal(issueId, ownRun) {
+  const a = readIssueAgents(issueId);
+  if (a.error) return a.error;
+  const reassign = `先 \`multica issue assign ${issueId} --to <你的名字>\` 或换一个 issue。`;
+  let others = a.agentSubscribers;
+  if (ownRun) {
+    const { taskId: task, run } = currentRun(issueId);
+    if (!task) return '--own-run 只能在 Multica agent run 内使用（没有 MULTICA_TASK_ID，也没有可用的 MULTICA_TASK_ENV_FILE）。';
+    if (!run) return `--own-run：当前任务 ${task} 不在 issue ${issueId} 的运行记录里（multica issue runs ${issueId} --output json），已拒绝发布。`;
+    if (run.squad_id) return '--own-run：本次 run 属于 squad，无法确认不会触发 squad 里的其他 agent，已拒绝发布。';
+    if (a.assigneeType === 'squad') return `issue ${issueId} 的 assignee 是 squad，评论可能触发 squad 里的 agent。${reassign}`;
+    if (a.assigneeType === 'agent' && a.assigneeId !== run.agent_id) return `issue ${issueId} 的 assignee 是另一个 agent，评论会触发它。${reassign}`;
+    others = a.agentSubscribers.filter(s => s.user_id !== run.agent_id);
+  } else {
+    if (a.assigneeType === 'agent') return `issue ${issueId} 的 assignee 是 agent，评论会触发它。${reassign}`;
+    if (a.assigneeType === 'squad') return `issue ${issueId} 的 assignee 是 squad，评论可能触发 squad 里的 agent。${reassign}`;
+  }
+  if (others.length) {
+    return `issue ${issueId} 有 agent 订阅者: ${others.map(x => x.name || x.id || x.user_id).join(', ')}，评论会触发。先确认队友意图，或 \`multica issue subscriber remove ${issueId} --user <agent名>\`。`;
+  }
+  return null;
+}
+// 评论触发的 run 只能回复到触发评论（平台规则）。没给 --parent 时，按本次 run 的记录自动带上
+function autoParent(issueId) {
+  const { run } = currentRun(issueId);
+  return (run && run.trigger_comment_id) || null;
+}
+function createIssue(title, project) {
+  const args = ['issue', 'create', '--title', cleanMentions(title), '--allow-duplicate', '--output', 'json'];
+  if (project) args.push('--project', project);
+  const out = multica(args);
+  const d = parseLine(out);
+  const id = (d && (d.id || (d.data && d.data.id))) || null;
   if (!id) die('创建 issue 失败: ' + out.slice(0, 200));
   return id;
 }
 
-// ---------- push ----------
-function cmdPush(opts) {
-  // 1. 定位会话
-  let sess = null;
-  if (opts.file) {
-    const f = path.resolve(opts.file);
-    if (!fs.existsSync(f)) die('文件不存在: ' + f);
-    if (f.endsWith('.md') || f.endsWith('.markdown')) {
-      sess = { tool: 'file', turns: [], sessionId: path.basename(f), raw: fs.readFileSync(f, 'utf8') };
-    } else { // jsonl 嗅探格式
-      const first = fs.readFileSync(f, 'utf8').split('\n')[0];
-      try { const d = JSON.parse(first); sess = (d.type === 'model_io' || d.request) ? renderZcode(f) : renderClaude(f); }
-      catch { die('无法识别的 jsonl 格式: ' + f); }
+// ---------- 发布（含降级链） ----------
+function publish(issueId, md, o) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'multica-sync-'));
+  try {
+    const base = ['issue', 'comment', 'add', issueId];
+    if (o.parent) base.push('--parent', o.parent);
+    const inlinePost = () => {
+      const f = path.join(tmp, 'comment.md');
+      fs.writeFileSync(f, md);
+      return multicaTry([...base, '--content-file', f, '--allow-external-file']);
+    };
+    if (o.inline || md.length <= INLINE_LIMIT) {
+      const r = inlinePost();
+      return r.ok ? { ok: true, channel: 'inline' } : r;
     }
+    const summary = md.split('\n---\n')[0] + `\n\n*(完整会话 ${md.length} 字符，见附件)*`;
+    const sf = path.join(tmp, 'summary.md');
+    const full = path.join(tmp, `session-${Date.now()}.md`);
+    fs.writeFileSync(sf, cleanMentions(summary));
+    fs.writeFileSync(full, md);
+    const r = multicaTry([...base, '--content-file', sf, '--attachment', full, '--allow-external-file']);
+    if (r.ok) return { ok: true, channel: 'attachment' };
+    info(`⚠ 附件通道失败（${firstLine(r.msg, 120)}），自动降级为内联全文`);
+    const r2 = inlinePost();
+    return r2.ok ? { ok: true, channel: 'inline (附件失败已降级)' } : r2;
+  } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+}
+
+function confirm(q) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise(res => rl.question(q, a => { rl.close(); res(/^y(es)?$/i.test((a || '').trim())); }));
+}
+
+// 预览：短内容全给；长内容给开头和结尾。结尾是最近的内容，用来确认选中的是当前会话（能看到刚执行的命令）
+function previewOf(md) {
+  const HEAD = 600, TAIL = 400;
+  return md.length <= HEAD + TAIL ? md : `${md.slice(0, HEAD)}\n\n…(中间省略 ${md.length - HEAD - TAIL} 字符)…\n\n${md.slice(-TAIL)}`;
+}
+
+// ---------- 发布前给疑似密钥打码 ----------
+// 会话里常有 env 输出、配置文件、curl 命令。实测：Multica agent run 里 agent 执行了 cat "$MULTICA_TASK_ENV_FILE"，
+// 输出里的 MULTICA_TOKEN 进了会话记录——工具输出哪怕截断到 300 字符也足够带出令牌，于是被原样发到了 issue 上。
+// 只处理把握大的几类（已知前缀的令牌、私钥块、名字明显是密钥而值像随机串的赋值），其余不动
+const SECRET_PATTERNS = [
+  ['Multica 令牌', /\bmat_[A-Za-z0-9]{6,}/g],
+  ['OpenAI / Anthropic 密钥', /\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}/g],
+  ['GitHub 令牌', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/g],
+  ['AWS 密钥', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+  ['Google API 密钥', /\bAIza[0-9A-Za-z_-]{35}\b/g],
+  ['Slack 令牌', /\bxox[baprs]-[A-Za-z0-9-]{10,}/g],
+  ['GitLab / HuggingFace / Shopify 令牌', /\b(?:glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{30,}|shpat_[A-Za-z0-9]{30,})/g],
+  ['JWT', /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g],
+  ['Bearer 令牌', /(?<=\bBearer\s+)[A-Za-z0-9._~+/-]{15,}/g], // 只打码令牌，保留 Bearer 这个词
+  ['智谱 / BigModel 密钥', /\b[0-9a-f]{32}\.[A-Za-z0-9]{12,}\b/g],
+];
+const PRIVATE_KEY_BLOCK = /(-----BEGIN [A-Z ]*PRIVATE KEY-----)([\s\S]*?)(-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+// KEY=value / "KEY": "value"。值要同时含字母和数字、至少 16 位才像随机串：代码里的标识符（config.database.password）、
+// 环境变量引用（process.env.X）、短口令都不会被误伤；*_id 是标识不是密钥，UUID 也不算
+const ASSIGNED_SECRET = /((?:["'`]|^|\b)[A-Za-z0-9_.-]*(?:token|api[_-]?key|secret|password|passwd|authorization|credential)(?![_-]?id)[A-Za-z0-9_.-]*["'`]?\s*(?::=|=>|[:=])\s*["'`]?)([A-Za-z0-9_\-./+=]{16,})/gi;
+const looksLikeUUID = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+function redactSecrets(text) {
+  const hits = {};
+  const bump = (kind) => { hits[kind] = (hits[kind] || 0) + 1; };
+  let out = String(text).replace(PRIVATE_KEY_BLOCK, (m, begin, body, end) => {
+    if (!body.trim()) return m;
+    bump('私钥');
+    return `${begin}[已打码]${end}`;
+  });
+  for (const [kind, re] of SECRET_PATTERNS) {
+    out = out.replace(re, () => { bump(kind); return '[已打码]'; });
+  }
+  out = out.replace(ASSIGNED_SECRET, (m, head, value) => {
+    if (!/[A-Za-z]/.test(value) || !/\d/.test(value) || looksLikeUUID(value)) return m;
+    bump('密钥赋值');
+    return `${head}[已打码]`;
+  });
+  return { text: out, hits };
+}
+
+// ---------- push ----------
+async function cmdPush(o) {
+  // 1. 定位内容
+  let sess;
+  if (o.file) {
+    const f = path.resolve(o.file);
+    if (!fs.existsSync(f)) die('文件不存在: ' + f);
+    if (/\.(md|markdown)$/i.test(f)) {
+      sess = { tool: 'file', turns: [], sessionId: path.basename(f), raw: fs.readFileSync(f, 'utf8') };
+    } else if (f.endsWith('.jsonl')) {
+      const first = fs.readFileSync(f, 'utf8').split('\n')[0];
+      const d = parseLine(first);
+      if (!d) die('无法识别的 jsonl 格式: ' + f);
+      sess = (d.type === 'model_io' || d.request) ? renderZcode(f) : renderClaude(f);
+    } else die('--file 仅支持 .md / .markdown / .jsonl');
   } else {
-    const tool = opts.tool === 'auto' ? null : opts.tool;
-    if (tool === 'claude' || !tool) { const f = findClaudeSession(opts.session); if (f) sess = renderClaude(f); }
-    if (!sess && (tool === 'zcode' || !tool)) { const f = findZcodeSession(opts.session); if (f) sess = renderZcode(f); }
-    if (!sess) die(`未找到会话（tool=${tool || 'auto'}）。在项目目录里运行，或用 --file/--session 指定。`);
+    const c = pickSession(o);
+    sess = c.tool === 'claude' ? renderClaude(c.f) : renderZcode(c.f);
   }
 
-  // 2. 渲染
-  let md;
-  if (sess.tool === 'file') {
-    md = `**会话同步** · 来源文件 · ${new Date().toLocaleString('zh-CN')}\n\n---\n\n${cleanMentions(sess.raw)}`;
-  } else {
-    md = renderMarkdown(sess, { summaryOnly: opts.summaryOnly, toolResults: !opts.noToolResults, toolResultChars: parseInt(opts.toolResultChars || '300', 10) });
-  }
-  const preview = md.length > 500 ? md.slice(0, 500) + `\n…(共 ${md.length} 字符)` : md;
-  const stats = sess.tool === 'file' ? { turns: '-', tools: '-' } : {
-    turns: sess.turns.filter(t => t.role === 'user').length, tools: sess.turns.filter(t => t.role === 'tool').length
-  };
-  info(`📄 会话: ${sess.tool} · ${stats.turns} 轮提问 · ${md.length} 字符`);
+  // 2. 渲染，然后给疑似密钥打码（预览和发布用的是同一份内容）
+  let md = sess.tool === 'file'
+    ? `**会话同步** · 来源文件 · 同步于 ${new Date().toLocaleString('zh-CN')}\n\n---\n\n${cleanMentions(sess.raw)}`
+    : renderMarkdown(sess, { summaryOnly: o.summaryOnly, toolResults: !o.noToolResults, toolResultChars: parseInt(o.toolResultChars || '300', 10) });
+  const redacted = redactSecrets(md);
+  md = redacted.text;
+  const users = sess.turns.filter(t => t.role === 'user');
+  const realUser = users.find(t => !t.text.startsWith('<') && !/^You are running/.test(t.text));
+  info(`📄 内容: ${sess.tool} · ${users.length} 轮提问 · ${md.length} 字符`);
+  const redactTotal = Object.values(redacted.hits).reduce((a, b) => a + b, 0);
+  if (redactTotal) info(`⚠ 内容里有 ${redactTotal} 处疑似密钥，已打码（${Object.entries(redacted.hits).map(([k, n]) => `${k} ×${n}`).join('，')}）。如果其中有仍然有效的密钥，请尽快轮换`);
 
   // 3. 确定 issue
   const links = loadLinks();
-  let issueId = opts.issue || links[cwdKey()]?.issueId;
-  let created = false;
-  if (opts.dryRun) {
-    if (!issueId) info('🔀 dry-run: 将创建新 issue（标题: [sync] ' + (opts.title || firstLine(sess.turns[0]?.text || sess.tool)) + '）');
-    else info(`🔀 dry-run: 将评论到 issue ${issueId}`);
-    info('\n--- 预览 ---\n' + preview);
+  let issueId = o.issue || (links[cwdKey()] || {}).issueId;
+  const newTitle = TITLE_PREFIX + (o.title || firstLine(stripTags((realUser || {}).text || ''), 50) || sess.sessionId);
+  if (o.dryRun) {
+    if (!issueId) info(`🔀 dry-run: 将创建新 issue「${newTitle}」并发布（正式发布需加 --yes）`);
+    else {
+      info(`🔀 dry-run: 将评论到 issue ${issueId}${o.parent ? `（回复评论 ${o.parent}）` : taskId() ? '（在 Multica agent run 内：评论触发的 run 会自动回复到触发评论）' : ''}`);
+      // 预览阶段就把拦截原因摆出来，免得用户确认了才发布失败；这里只做只读检查，不发布
+      const why = safetyRefusal(issueId, o.ownRun);
+      info(why ? `⚠ 正式发布会被拒绝：${why}` : '✓ 目标 issue 安全检查通过');
+    }
+    info('\n--- 预览 ---\n' + previewOf(md));
     return;
   }
+  let created = false;
   if (!issueId) {
-    const realUser = sess.turns?.find(t => t.role === 'user' && !t.text.startsWith('<') && !/^You are running/.test(t.text));
-    const title = opts.title || firstLine(stripTags(realUser?.text) || sess.tool, 50);
-    issueId = createIssue(`[sync] ${title}`);
+    if (!o.yes) {
+      if (process.stdin.isTTY && process.stdout.isTTY) {
+        const ok = await confirm(`将创建新 issue「${newTitle}」并发布，继续? [y/N] `);
+        if (!ok) { info('已取消，未创建任何内容。'); return; }
+      } else {
+        die('未指定 --issue 且当前目录未 link，将新建 issue 并发布。非交互环境请加 --yes（先 --dry-run 预览并让用户确认），或先 multica-sync link <issue-id>。');
+      }
+    }
+    issueId = createIssue(newTitle, o.project);
     created = true;
     info(`🆕 已创建 issue ${issueId}（无 assignee、无订阅者 → 评论不会触发 agent）`);
   } else {
-    issueSafety(issueId); // 有 agent 则拒绝
-    info(`🎯 目标 issue ${issueId} 安全检查通过`);
+    const why = safetyRefusal(issueId, o.ownRun);
+    if (why) die(why);
+    info(`🎯 目标 issue ${issueId} 安全检查通过${o.ownRun ? '（--own-run：记录到本次 run 自己的 issue）' : ''}`);
   }
-  links[cwdKey()] = { issueId, tool: sess.tool, updatedAt: new Date().toISOString() };
-  saveLinks(links);
+  if (!o.parent) {
+    const p = autoParent(issueId);
+    if (p) { o.parent = p; info(`🔁 当前在 Multica agent run 内，自动回复到触发评论 ${p}`); }
+  }
 
-  // 4. 发布：短文内联；长文摘要+附件
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'multica-sync-'));
-  try {
-    if (md.length <= INLINE_LIMIT) {
-      const f = path.join(tmpDir, 'comment.md');
-      fs.writeFileSync(f, md);
-      multica(['issue', 'comment', 'add', issueId, '--content-file', f, '--allow-external-file']);
-      info('💬 已发布完整会话评论');
-    } else {
-      const summary = md.split('\n---\n')[0] + `\n\n*(完整会话 ${md.length} 字符，见附件)*`;
-      const sf = path.join(tmpDir, 'summary.md');
-      const full = path.join(tmpDir, `session-${Date.now()}.md`);
-      fs.writeFileSync(sf, cleanMentions(summary));
-      fs.writeFileSync(full, md);
-      multica(['issue', 'comment', 'add', issueId, '--content-file', sf, '--attachment', full, '--allow-external-file']);
-      info('💬 已发布摘要评论 + 完整会话附件');
+  // 4. 发布；新建的 issue 发布失败就撤销它（目录绑定只在发布成功后才写，所以不会留下失效绑定）
+  const r = publish(issueId, md, o);
+  if (!r.ok) {
+    if (created) {
+      const c = multicaTry(['issue', 'status', issueId, 'cancelled']);
+      info(c.ok ? `⚠ 发布失败，已自动撤销本次新建的 issue ${issueId}` : `⚠ 发布失败，且自动撤销 issue ${issueId} 也失败，请手动处理`);
     }
-    info(`✅ 同步完成 → issue ${issueId}`);
-  } finally { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} }
+    let hint = '';
+    if (taskId() && !o.parent) hint = '\n  当前在 Multica agent run 内：评论触发的 run 只能回复到触发评论。可用 `multica issue runs <issue-id> --output json` 找到 id 等于任务 id 的记录，把它的 trigger_comment_id 作为 --parent 传入。';
+    die(`发布失败:\n  ${r.msg}${hint}`);
+  }
+  // 绑定是给人在自己的项目目录里重复同步用的；agent run 的工作目录是每个任务一份的临时目录，不绑定
+  if (!taskId()) {
+    links[cwdKey()] = { issueId, tool: sess.tool, updatedAt: new Date().toISOString() };
+    saveLinks(links);
+  }
+  info(`💬 已发布（通道: ${r.channel}）→ issue ${issueId}`);
+  info('✅ 同步完成');
 }
 
-// ---------- status / link / init ----------
+// ---------- sessions / status / link / unlink / init ----------
+function cmdSessions(o) {
+  const limit = parseInt(o.limit || '20', 10);
+  if (!(limit > 0)) die('--limit 需要一个正整数');
+  const items = listCandidates(o);
+  if (!items.length) die(`没有找到会话。${o.all ? '' : '换个项目目录运行，或加 --all 全盘扫描。'}`);
+  info(`共 ${items.length} 个会话（${o.all ? '全盘' : '当前目录 claude + zcode 全部'}），按时间倒序前 ${Math.min(limit, items.length)} 个:\n`);
+  for (const c of items.slice(0, limit)) info(describeSession(c));
+  info('\n同步某一个: multica-sync push --session <上面的 id> --dry-run   # 先预览，确认是当前会话再发布');
+}
 function cmdStatus() {
-  const links = loadLinks();
-  const l = links[cwdKey()];
-  let who = '未知';
-  try { const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.multica', 'config.json'), 'utf8')); who = c.server_url; } catch {}
-  info(`Multica server: ${who}`);
+  const l = loadLinks()[cwdKey()];
+  let server = '未知';
+  try { server = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.multica', 'config.json'), 'utf8')).server_url || '默认'; } catch {}
+  info(`multica CLI: ${multicaBin()}${process.env.MULTICA_CLI_PATH ? '（来自 MULTICA_CLI_PATH）' : '（来自 PATH）'}`);
+  info(`Multica server: ${server}`);
   info(`当前目录: ${process.cwd()}`);
-  info(l ? `已关联 issue: ${l.issueId} (${l.tool}, 更新于 ${l.updatedAt})` : '未关联 issue（push 时将自动创建）');
+  info(l ? `已关联 issue: ${l.issueId} (${l.tool}, 更新于 ${l.updatedAt})` : '未关联 issue（push 时将创建新 issue，或先 link <issue-id>）');
 }
 function cmdInit() {
   const src = path.join(__dirname, '..', 'skills');
@@ -324,44 +675,90 @@ function cmdInit() {
   info(`完成: ${n} 处安装。重启对应工具后生效。`);
 }
 
-// ---------- 入口 ----------
+// ---------- 参数解析 ----------
+const COMMANDS = ['push', 'sessions', 'status', 'link', 'unlink', 'init'];
+const BOOL_FLAGS = new Set(['summary-only', 'no-tool-results', 'inline', 'dry-run', 'yes', 'latest', 'all', 'own-run']);
+const VALUE_FLAGS = new Set(['tool', 'session', 'file', 'issue', 'parent', 'title', 'project', 'tool-result-chars', 'limit']);
+const FLAG_MAP = { 'summary-only': 'summaryOnly', 'no-tool-results': 'noToolResults', 'tool-result-chars': 'toolResultChars', 'dry-run': 'dryRun', 'own-run': 'ownRun' };
+
 function parseArgs(argv) {
-  const cmd = argv[0] || 'help';
+  const cmd = argv[0];
+  if (!cmd || cmd === 'help' || cmd === '-h' || cmd === '--help') return { cmd: 'help', opts: { topic: argv[1] } };
+  if (cmd === 'version' || cmd === '--version' || cmd === '-v') return { cmd: 'version', opts: {} };
+  if (!COMMANDS.includes(cmd)) {
+    die(`未知命令: ${cmd}（可用: ${COMMANDS.join(', ')}；--help 查看用法）`);
+  }
   const opts = { _: [] };
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--tool') opts.tool = argv[++i];
-    else if (a === '--file') opts.file = argv[++i];
-    else if (a === '--session') opts.session = argv[++i];
-    else if (a === '--issue') opts.issue = argv[++i];
-    else if (a === '--title') opts.title = argv[++i];
-    else if (a === '--summary-only') opts.summaryOnly = true;
-    else if (a === '--no-tool-results') opts.noToolResults = true;
-    else if (a === '--tool-result-chars') opts.toolResultChars = argv[++i];
-    else if (a === '--dry-run') opts.dryRun = true;
-    else if (a === '--force') opts.force = true;
-    else opts._.push(a);
+    if (a === '-h' || a === '--help') return { cmd: 'help', opts: { topic: cmd } };
+    if (!a.startsWith('--')) { opts._.push(a); continue; }
+    const name = a.replace(/^--/, '');
+    if (BOOL_FLAGS.has(name)) opts[FLAG_MAP[name] || name] = true;
+    else if (VALUE_FLAGS.has(name)) {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith('--')) die(`--${name} 需要一个值`);
+      opts[FLAG_MAP[name] || name] = v;
+    } else die(`未知参数: ${a}（--help 查看用法）`);
   }
+  // 位置参数只有 link <issue-id> 用；其余命令收到位置参数多半是漏写了 --file / --session，不能静默忽略
+  if (cmd !== 'link' && opts._.length) die(`未知参数: ${opts._[0]}（--help 查看用法；文件用 --file，会话用 --session）`);
+  if (opts.tool && !['auto', 'claude', 'zcode'].includes(opts.tool)) die(`--tool 只支持 auto|claude|zcode，收到: ${opts.tool}`);
   return { cmd, opts };
 }
-const { cmd, opts } = parseArgs(process.argv.slice(2));
-switch (cmd) {
-  case 'push': cmdPush(opts); break;
-  case 'status': cmdStatus(); break;
-  case 'link': {
-    const id = opts._[0]; if (!id) die('用法: multica-sync link <issue-id>');
-    const links = loadLinks(); links[cwdKey()] = { issueId: id, updatedAt: new Date().toISOString() }; saveLinks(links);
-    info(`🔗 ${process.cwd()} → issue ${id}`); break;
+
+function usage(topic) {
+  if (topic === 'push') {
+    info(`multica-sync push — 同步会话/文件到 Multica issue
+
+  --session <id>     指定会话 id（文件名前缀匹配；claude 全盘 + zcode 全盘）
+  --file <path>      上传本地聊天记录文件（.md 直接同步；.jsonl 自动识别 claude/zcode 格式）
+  --latest           多候选时显式取最新（发布前先用 --dry-run 核对"首个请求"）
+  --tool auto|claude|zcode
+  --issue <id>       目标 issue（缺省用当前目录 link 的 issue，否则新建）
+  --parent <cid>     回复到指定评论线程。在 Multica agent run 内会按本次 run 自动带上
+  --title <t>        新建 issue 的标题（自动加 [sync] 前缀）
+  --project <id>     新建 issue 归属项目
+  --summary-only     只发摘要
+  --no-tool-results  不带工具输出
+  --tool-result-chars <n>  工具输出截断长度（默认 300）
+  --inline           强制全文内联（不走附件）
+  --own-run          在 Multica agent run 内，记录到本次 run 自己的 agent issue（该 issue 上不能有其他 agent）
+  --dry-run          只预览不发布
+  --yes              非交互环境下确认新建 issue（交互环境改为 y/N 询问）`);
+    return;
   }
-  case 'unlink': { const links = loadLinks(); delete links[cwdKey()]; saveLinks(links); info('已解除关联'); break; }
-  case 'init': cmdInit(); break;
-  default:
-    info(`multica-sync v${require('../package.json').version}
+  info(`multica-sync v${VERSION} — 同步本地 AI 会话/聊天记录到 Multica（纯记录，不触发 agent）
+
 用法:
-  multica-sync push [--tool auto|claude|zcode|file] [--file PATH] [--session ID]
-                    [--issue ID] [--title T] [--summary-only] [--dry-run]
-  multica-sync status        查看当前目录的关联状态
-  multica-sync link <id>     手动关联 issue
-  multica-sync unlink        解除关联
-  multica-sync init          为检测到的工具安装 skill`);
+  multica-sync push [--session ID | --file PATH | --latest] [--issue ID] [--parent COMMENT-ID]
+                     [--title T] [--project ID] [--summary-only] [--no-tool-results]
+                     [--tool-result-chars N] [--inline] [--own-run] [--dry-run] [--yes]
+  multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode]   列出本地会话（id + 首句预览）
+  multica-sync status                          查看当前目录关联状态
+  multica-sync link <issue-id>                 手动关联 issue
+  multica-sync unlink                          解除关联
+  multica-sync init                            为检测到的工具安装 skill（claude / zcode / cursor）
+
+发布通道: ≤${INLINE_LIMIT} 字符内联；更长走 摘要+附件；附件失败自动降级内联全文。
+子命令用法: multica-sync help push`);
 }
+
+// ---------- 入口 ----------
+(async () => {
+  const { cmd, opts } = parseArgs(process.argv.slice(2));
+  switch (cmd) {
+    case 'help': usage(opts.topic); break;
+    case 'version': info(`multica-sync v${VERSION}`); break;
+    case 'push': await cmdPush(opts); break;
+    case 'sessions': cmdSessions(opts); break;
+    case 'status': cmdStatus(); break;
+    case 'init': cmdInit(); break;
+    case 'link': {
+      const id = opts._[0]; if (!id) die('用法: multica-sync link <issue-id>');
+      const links = loadLinks(); links[cwdKey()] = { issueId: id, updatedAt: new Date().toISOString() }; saveLinks(links);
+      info(`🔗 ${process.cwd()} → issue ${id}`); break;
+    }
+    case 'unlink': { const links = loadLinks(); delete links[cwdKey()]; saveLinks(links); info('已解除关联'); break; }
+  }
+})().catch(e => die(e && e.stack ? e.stack.split('\n').slice(0, 3).join('\n') : String(e)));

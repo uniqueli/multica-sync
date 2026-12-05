@@ -12,14 +12,32 @@ Cursor 的会话无法被外部工具直接读取，所以流程是：**先把�
 
 1. 把本次对话整理为 markdown（用户请求 → 你的处理 → 结论/改动清单），写入临时文件，
    例如 `/tmp/cursor-session.md`
-2. 执行：
+2. 预览。用户指定了 issue 就把 `--issue` 一起带上，让预览和正式发布指向同一个目标：
 
 ```bash
+multica-sync push --file /tmp/cursor-session.md --title <一句话主题> --issue <issue-id> --dry-run
 multica-sync push --file /tmp/cursor-session.md --title <一句话主题> --dry-run
-multica-sync push --file /tmp/cursor-session.md --title <一句话主题>
 ```
 
+   预览里 `🔀 dry-run:` 一行写的是 `将评论到 issue …` 时，下一行必须是 `安全检查通过`；出现 `会被拒绝` 就把
+   原因告诉用户，不要绕过
+
+3. 把预览给用户看，用户同意后去掉 `--dry-run`、其余参数不变再跑一遍。预览里写的是 `将创建新 issue` 时加
+   `--yes`，你执行命令的环境没有终端，不带会被拒绝：
+
+```bash
+multica-sync push --file /tmp/cursor-session.md --title <一句话主题> --issue <issue-id>
+multica-sync push --file /tmp/cursor-session.md --title <一句话主题> --yes
+```
+
+4. 把输出里的 issue id 告诉用户
+
 说明：
-- 不指定 `--issue` 时自动创建 `[sync]` 前缀的纯记录 issue；同目录复用
-- 工具会拒绝向 agent 认领/订阅的 issue 发布，并清洗 @mention，不会误触发 agent
-- 前置：`npm i -g multica-sync`（或 `npx multica-sync`），且已 `multica login`
+- 需要 multica-sync v1.0.0 及以上（`multica-sync version`）；命令找不到时，知道装在哪就用绝对路径，
+  没装就 `npm i -g multica-sync`
+- 已 `multica login`，工具优先使用 `$MULTICA_CLI_PATH`
+- 目录绑定一次即可，之后在同一目录免带 `--issue`：`multica-sync link <issue-id>` 绑定 / `unlink` 解除 / `status` 查看
+- 工具会拒绝向 agent 认领、squad 认领或挂着 agent 订阅者的 issue 发布，并清洗 @mention
+- 超长内容自动走"摘要 + 附件"，附件失败自动降级内联全文；`--inline` 强制全文内联
+- 在 Multica agent run 内，工具会自动回复到本次 run 的触发评论下（任务 id 取自 `MULTICA_TASK_ID`，没有时取自
+  `MULTICA_TASK_ENV_FILE`）
