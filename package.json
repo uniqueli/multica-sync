@@ -1,9 +1,12 @@
 {
   "name": "multica-sync",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Sync local AI coding sessions (Claude Code / ZCode / any markdown) to Multica issues as inert comments — never triggers agents. Cross-tool skills included.",
   "bin": {
     "multica-sync": "bin/multica-sync.js"
+  },
+  "scripts": {
+    "test": "node --test"
   },
   "files": [
     "bin",

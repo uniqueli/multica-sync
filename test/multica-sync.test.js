@@ -1,0 +1,1031 @@
+'use strict';
+// multica-sync 的离线行为测试。运行：npm test
+//
+// 每次 multica 调用都打到假的 CLI（只记录调用、按预设回复、绝不联网），HOME 指向临时目录，
+// 所以测试不会碰真实的 ~/.claude、~/.zcode、~/.multica-sync。
+// 假 CLI 返回的字段结构（assignee_type / user_type / trigger_comment_id …）取自 multica 0.14.0 的真实返回。
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const SCRIPT = path.join(__dirname, '..', 'bin', 'multica-sync.js');
+const AGENT = 'agent-0001';
+const OTHER_AGENT = 'agent-0002';
+const MEMBER = 'member-0001';
+const T0 = new Date('2026-01-01T00:00:00Z');
+const HOUR = 3600 * 1000;
+
+// 假的 multica CLI。调用记录追加到 STUB_LOG（每行一个 JSON），回复与失败由 STUB_STATE 决定：
+//   fail:     命中即失败的命令前缀，如 ['issue subscriber list']
+//   failWith: { 命令前缀: [须同时出现的 flag] }，如 { 'issue comment add': ['--attachment'] }
+//   reply:    { 命令前缀: 返回的 JSON }，没设置的命令返回 {}
+const STUB = [
+  '#!/usr/bin/env node',
+  "'use strict';",
+  "const fs = require('fs');",
+  'const args = process.argv.slice(2);',
+  "const state = JSON.parse(fs.readFileSync(process.env.STUB_STATE, 'utf8'));",
+  'const content = {};',
+  "args.forEach((a, i) => {",
+  "  if (a === '--content-file' || a === '--attachment') { try { content[a.slice(2)] = fs.readFileSync(args[i + 1], 'utf8'); } catch {} }",
+  '});',
+  "fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ args, content }) + '\\n');",
+  '// 命令键按前缀匹配，issue id 出现在哪个位置都不影响，如 "issue get" 匹配 "issue get ISSUE-1 --output json"',
+  "const line = args.join(' ');",
+  "const hit = k => line === k || line.startsWith(k + ' ');",
+  "const failKey = (state.fail || []).find(hit);",
+  'const failWithKey = Object.keys(state.failWith || {}).find(hit);',
+  "if (failKey || (failWithKey && state.failWith[failWithKey].every(f => args.includes(f)))) {",
+  "  console.error('stub: simulated failure of ' + (failKey || failWithKey));",
+  '  process.exit(1);',
+  '}',
+  "const replyKey = Object.keys(state.reply || {}).filter(hit).sort((a, b) => b.length - a.length)[0];",
+  'const reply = replyKey ? state.reply[replyKey] : undefined;',
+  "process.stdout.write(reply === undefined ? '{}' : JSON.stringify(reply));",
+  '',
+].join('\n');
+
+function sandbox(t, cwdSegments = ['project']) {
+  // 取真实路径：macOS 的临时目录在 /var 下，那是 /private/var 的符号链接，
+  // 子进程里 process.cwd() 拿到的是真实路径，夹具必须和它一致
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'multica-sync-test-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  const cwd = path.join(root, ...cwdSegments);
+  const bin = path.join(root, 'bin');
+  const log = path.join(root, 'calls.jsonl');
+  const stateFile = path.join(root, 'stub-state.json');
+  for (const d of [home, cwd, bin]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(stateFile, '{}');
+  fs.writeFileSync(path.join(bin, 'multica'), STUB, { mode: 0o755 });
+  return {
+    root, home, cwd,
+    state: (s) => fs.writeFileSync(stateFile, JSON.stringify(s)),
+    // MULTICA_CLI_PATH 指向假 CLI，所以无论 PATH 里有什么，真实的 multica 都不可能被调用
+    run: (args, extraEnv = {}) => spawnSync(process.execPath, [SCRIPT, ...args], {
+      cwd, input: '', encoding: 'utf8',
+      env: {
+        HOME: home,
+        PATH: [bin, path.dirname(process.execPath)].join(path.delimiter),
+        MULTICA_CLI_PATH: path.join(bin, 'multica'),
+        STUB_LOG: log, STUB_STATE: stateFile,
+        ...extraEnv,
+      },
+    }),
+    calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []),
+  };
+}
+
+const isCall = (c, ...prefix) => prefix.every((p, i) => c.args[i] === p);
+const comments = (sb) => sb.calls().filter(c => isCall(c, 'issue', 'comment', 'add'));
+const stateDir = (sb) => path.join(sb.home, '.multica-sync');
+// 目录绑定：从 v0.2.0 起就是 ~/.multica-sync/links.json，结构没变
+function linkOf(sb) {
+  const f = path.join(stateDir(sb), 'links.json');
+  return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8'))[sb.cwd] : undefined;
+}
+// ~/.multica-sync 下任何文件里都不该再出现这个目录（换个文件名也逃不掉）
+function stateMentionsCwd(sb) {
+  if (!fs.existsSync(stateDir(sb))) return false;
+  return fs.readdirSync(stateDir(sb)).some(f => fs.readFileSync(path.join(stateDir(sb), f), 'utf8').includes(sb.cwd));
+}
+const issueGet = (assignee_type, assignee_id = null) => ({ id: 'ISSUE-1', assignee_type, assignee_id });
+const sub = (user_type, user_id) => ({ user_type, user_id });
+// 本次测试进程"所在的 Multica run"：一条评论触发的 run，属于 AGENT
+const ownRun = { id: 'task-1', agent_id: AGENT, squad_id: null, status: 'running', trigger_comment_id: 'comment-9' };
+
+// 在工作目录里放一个 markdown 文件，返回 push --file 的参数
+function pushFile(sb, extra = [], text = '# 记录\n\n今天的改动说明。\n', name = 'note.md') {
+  fs.writeFileSync(path.join(sb.cwd, name), text);
+  return ['push', '--file', name, ...extra];
+}
+
+// Claude Code 把 cwd 里所有非字母数字字符编码成 "-" 作为项目目录名
+// （实测与 ~/.claude/projects 下全部真实目录名一致）
+const claudeDirFor = (home, cwd) => path.join(home, '.claude', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+function claudeSession(home, cwd, id, prompt, mtime) {
+  const dir = claudeDirFor(home, cwd);
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, id + '.jsonl');
+  fs.writeFileSync(f, [
+    JSON.stringify({ type: 'user', cwd, sessionId: id, message: { role: 'user', content: prompt } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } }),
+  ].join('\n') + '\n');
+  fs.utimesSync(f, mtime, mtime);
+}
+// 一个简单的 zcode 会话：一次提问、一轮追问（用下面定义的 zRecord 写成真实的窗口格式）
+function zcodeSession(home, id, prompt, mtime, systemBytes = 0) {
+  const sys = { role: 'system', content: 's'.repeat(systemBytes) };
+  const u = zUser(prompt);
+  writeZcode(home, id, [
+    zRecord(id, 0, [sys, u], { text: 'done' }),
+    zRecord(id, 0, [sys, u, zAssistant('done'), zUser('第二轮')], { text: 'done 2' }),
+  ], mtime);
+}
+// zcode 的 rollout：每行是一次模型请求的快照。messages 是从 messageOffset 起的一段"窗口"
+// （tail 是最近 64 条，delta 是新增的几条），messageCount 是当时对话的总条数，response 是这次请求的回复
+const zRecord = (id, offset, messages, response = {}, kind = 'tail') => ({
+  type: 'model_io', sessionId: id,
+  request: { messageOffset: offset, messageCount: offset + messages.length, messagesKind: kind, messages },
+  response: { text: '', toolCalls: [], ...response },
+});
+const zUser = (content) => ({ role: 'user', content });
+const zAssistant = (text, toolCalls = []) => ({ role: 'assistant', content: text ? [{ type: 'text', text }] : [], toolCalls });
+const zTool = (toolCallId, content) => ({ role: 'tool', toolCallId, content, isError: false });
+function writeZcode(home, id, records, mtime) {
+  const dir = path.join(home, '.zcode', 'cli', 'rollout');
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'model-io-' + id + '.jsonl');
+  fs.writeFileSync(f, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+  fs.utimesSync(f, mtime, mtime);
+}
+const NOTICE = '<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n后台任务结束\n</system-reminder>';
+// 把一个 zcode 会话发到安全的人力 issue 上，返回发出去的 markdown
+function postedMarkdown(t, records, env = {}) {
+  const sb = sandbox(t);
+  writeZcode(sb.home, 'sess_win', records, T0);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('member', MEMBER)] } });
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1'], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 1);
+  return comments(sb)[0].content['content-file'];
+}
+
+// ---------- 安全检查 ----------
+
+test('拒绝向 agent 认领的 issue 发布', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('agent', AGENT), 'issue subscriber list': [sub('member', MEMBER)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /assignee 是 agent/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('拒绝向 squad 认领的 issue 发布', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('squad', 'squad-0001'), 'issue subscriber list': [] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /squad/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('拒绝向有 agent 订阅者的 issue 发布', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('member', MEMBER), sub('agent', AGENT)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /agent 订阅者/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('订阅者查询失败时拒绝发布', (t) => {
+  const sb = sandbox(t);
+  sb.state({ fail: ['issue subscriber list'], reply: { 'issue get': issueGet('member', MEMBER) } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /订阅者/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('订阅者返回格式无法识别时拒绝发布', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': { unexpected: true } } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /订阅者/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('向人力认领、无 agent 订阅者的 issue 正常发布', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('member', MEMBER)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 1);
+  assert.equal(comments(sb)[0].args[3], 'ISSUE-1');
+});
+
+// ---------- 参数严格解析 ----------
+
+test('push --help 只打印用法，不调用 multica', (t) => {
+  const sb = sandbox(t);
+  const r = sb.run(pushFile(sb, ['--help']));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--dry-run/);
+  assert.match(r.stdout, /--yes/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('拼错的参数直接报错，不调用 multica', (t) => {
+  const sb = sandbox(t);
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--dry-runn']));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /未知参数: --dry-runn/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('缺值的参数直接报错，不调用 multica', (t) => {
+  const sb = sandbox(t);
+  const r = sb.run(pushFile(sb, ['--issue']));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--issue 需要一个值/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('--tool 取值非法时直接报错', (t) => {
+  const sb = sandbox(t);
+  const r = sb.run(pushFile(sb, ['--tool', 'cursor', '--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--tool/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('多余的位置参数直接报错，不会静默忽略', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_1', '已有的会话', T0);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  // 忘了写 --file：note.md 被当成位置参数，不能就这样去同步别的会话
+  const r = sb.run(['push', 'note.md', '--issue', 'ISSUE-1']);
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /未知参数: note\.md/);
+  assert.equal(comments(sb).length, 0);
+});
+
+// ---------- 新建 issue 需确认 ----------
+
+test('非交互环境新建 issue 必须带 --yes', (t) => {
+  const sb = sandbox(t);
+  const r = sb.run(pushFile(sb));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--yes/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('dry-run 不调用 multica，也不写目录绑定', (t) => {
+  const sb = sandbox(t);
+  const r = sb.run(pushFile(sb, ['--dry-run']));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /预览/);
+  assert.equal(sb.calls().length, 0);
+  assert.equal(fs.existsSync(stateDir(sb)), false);
+});
+
+test('dry-run 指向会被拒绝的 issue 时，在预览里说明原因', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_1', '预览用的会话', T0);
+  sb.state({ reply: { 'issue get': issueGet('agent', AGENT), 'issue subscriber list': [] } });
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /会被拒绝/);
+  assert.match(r.stdout, /assignee 是 agent/);
+  assert.match(r.stdout, /预览/, '拦截原因要和内容预览一起给出');
+  assert.equal(comments(sb).length, 0);
+  assert.equal(stateMentionsCwd(sb), false);
+});
+
+test('dry-run 指向可以发布的 issue 时，说明安全检查通过', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_1', '预览用的会话', T0);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('member', MEMBER)] } });
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /安全检查通过/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('dry-run 时查不到目标 issue，提示原因但不中断预览', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_1', '预览用的会话', T0);
+  sb.state({ fail: ['issue get'] });
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /读取 issue ISSUE-1 失败/);
+  assert.match(r.stdout, /预览/);
+});
+
+test('dry-run 的预览同时给出开头和结尾', (t) => {
+  // 结尾是最近的内容，agent 靠它确认选中的是当前会话（能看到自己刚执行的命令）
+  const sb = sandbox(t);
+  const filler = Array.from({ length: 40 }, (_, i) => zAssistant(`中间的第 ${i} 段回复，写得足够长以便超过预览的长度。`.repeat(3)));
+  writeZcode(sb.home, 'sess_long', [zRecord('sess_long', 0, [zUser('开头的问题'), ...filler, zUser('结尾的提问')], { text: '最后的回复' })], T0);
+  const r = sb.run(['push', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /结尾的提问/);
+  assert.match(r.stdout, /最后的回复/);
+  assert.ok(r.stdout.indexOf('结尾的提问') < r.stdout.indexOf('最后的回复'));
+});
+
+test('带 --yes 时创建 issue 并发布', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue create': { id: 'ISSUE-NEW' } } });
+  const r = sb.run(pushFile(sb, ['--yes']));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 1);
+  assert.equal(comments(sb)[0].args[3], 'ISSUE-NEW');
+});
+
+// ---------- 目录绑定与回滚 ----------
+
+test('发布成功后把目录绑定写进 links.json', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue create': { id: 'ISSUE-NEW' } } });
+  sb.run(pushFile(sb, ['--yes']));
+  assert.equal(linkOf(sb).issueId, 'ISSUE-NEW');
+});
+
+test('沿用 v0.2.0 的 links.json 里已有的目录绑定', (t) => {
+  const sb = sandbox(t);
+  fs.mkdirSync(stateDir(sb), { recursive: true });
+  fs.writeFileSync(path.join(stateDir(sb), 'links.json'), JSON.stringify({ [sb.cwd]: { issueId: 'ISSUE-OLD', tool: 'file', updatedAt: '2026-11-17T06:37:07.892Z' } }));
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(pushFile(sb));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(sb.calls().some(c => isCall(c, 'issue', 'create')), false);
+  assert.equal(comments(sb)[0].args[3], 'ISSUE-OLD');
+});
+
+test('新建 issue 后发布失败：取消该 issue，且不留目录绑定', (t) => {
+  const sb = sandbox(t);
+  sb.state({ fail: ['issue comment add'], reply: { 'issue create': { id: 'ISSUE-NEW' } } });
+  const r = sb.run(pushFile(sb, ['--yes']));
+  assert.notEqual(r.status, 0);
+  assert.equal(sb.calls().some(c => isCall(c, 'issue', 'status', 'ISSUE-NEW') && c.args[3] === 'cancelled'), true);
+  assert.equal(stateMentionsCwd(sb), false, '发布失败后目录不应绑到一个已取消的 issue');
+});
+
+test('向已有 issue 发布失败时不取消 issue', (t) => {
+  const sb = sandbox(t);
+  sb.state({ fail: ['issue comment add'], reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0);
+  assert.equal(sb.calls().some(c => isCall(c, 'issue', 'status')), false);
+});
+
+// ---------- 发布通道 ----------
+
+test('超过 6000 字符走摘要加附件', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const long = '# 长会话\n\n' + 'x'.repeat(7000);
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1'], long));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 1);
+  assert.equal(comments(sb)[0].args.includes('--attachment'), true);
+  assert.match(comments(sb)[0].content['content-file'], /见附件/);
+  // 附件是完整的渲染稿（带头部信息），正文原样在里面；头部的时间是同步时间，要标明
+  assert.match(comments(sb)[0].content.attachment, /^\*\*会话同步\*\* · 来源文件 · 同步于 \d{4}\/\d{1,2}\/\d{1,2}/);
+  assert.ok(comments(sb)[0].content.attachment.includes(long));
+});
+
+test('附件失败时降级为内联全文', (t) => {
+  const sb = sandbox(t);
+  sb.state({ failWith: { 'issue comment add': ['--attachment'] }, reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const long = '# 长会话\n\n' + 'x'.repeat(7000);
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1'], long));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 2);
+  assert.equal(comments(sb)[1].args.includes('--attachment'), false);
+  assert.ok(comments(sb)[1].content['content-file'].length > 6000);
+});
+
+test('新建 issue 的标题带 [sync] 前缀', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue create': { id: 'ISSUE-NEW' } } });
+  const r = sb.run(pushFile(sb, ['--yes']));
+  assert.equal(r.status, 0, r.stderr);
+  const create = sb.calls().find(c => isCall(c, 'issue', 'create'));
+  const title = create.args[create.args.indexOf('--title') + 1];
+  assert.match(title, /^\[sync\] /);
+});
+
+test('正文里的 @提及 用零宽字符打断', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  sb.run(pushFile(sb, ['--issue', 'ISSUE-1'], '请 @agent-bot 看一下\n'));
+  assert.ok(comments(sb)[0].content['content-file'].includes('@\u200bagent-bot'));
+});
+
+test('链接式提及只留文字，mention:// 目标不会原样发出去', (t) => {
+  // 平台按链接目标识别提及：会话里抄来的 [@名字](mention://agent/<id>) 原样发出去会真的触发 agent
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1'], [
+    '请 [@liguojing](mention://member/11111111-2222-3333-4444-555555555555) 看',
+    '派给 [@worker](mention://agent/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee) 处理',
+    '不带 @ 的 [liguojing](mention://member/11111111-2222-3333-4444-555555555555)',
+    '裸地址 mention://agent/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    '普通链接 [文档](https://example.com/a) 保持不变',
+  ].join('\n') + '\n'));
+  assert.equal(r.status, 0, r.stderr);
+  const md = comments(sb)[0].content['content-file'];
+  assert.doesNotMatch(md, /mention:\/\//);
+  assert.match(md, /@\u200bliguojing/);
+  assert.match(md, /@\u200bworker/);
+  assert.match(md, /不带 @ 的 liguojing\n/);
+  assert.match(md, /\[文档\]\(https:\/\/example\.com\/a\)/);
+});
+
+// ---------- 会话发现 ----------
+
+test('zcode 会话首行超过 64KB 时仍能显示首句预览', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_big', '帮我修登录 bug', T0, 200000);
+  const r = sb.run(['sessions']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /帮我修登录 bug/);
+});
+
+test('sessions --all 列出其他项目目录的 claude 会话', (t) => {
+  const sb = sandbox(t);
+  claudeSession(sb.home, path.join(sb.root, 'other-project'), 'c-remote', '别的项目的会话', T0);
+  const r = sb.run(['sessions', '--all']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /c-remote/);
+  assert.match(r.stdout, /别的项目的会话/);
+});
+
+test('当前目录路径含句点和下划线时也能找到 claude 会话', (t) => {
+  // Multica agent 的工作目录长这样，Claude Code 会把 "." 和 "_" 都编码成 "-"
+  const sb = sandbox(t, ['multica_workspaces_desktop-multica.jiaoyanyun.com', 'jiuzhangaix-1', 'task-7', 'workdir']);
+  claudeSession(sb.home, sb.cwd, 'c-dot', 'agent run 里的会话', T0);
+  const r = sb.run(['push', '--dry-run', '--latest']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /agent run 里的会话/);
+});
+
+test('--latest 取 claude 与 zcode 中最新的那个', (t) => {
+  const sb = sandbox(t);
+  claudeSession(sb.home, sb.cwd, 'c-old', '较早的 claude 会话', T0);
+  zcodeSession(sb.home, 'z-new', '较新的 zcode 会话', new Date(T0.getTime() + HOUR));
+  const r = sb.run(['push', '--dry-run', '--latest']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /较新的 zcode 会话/);
+  assert.doesNotMatch(r.stdout, /较早的 claude 会话/);
+});
+
+test('多个候选且未指定时报错并列出，不调用 multica', (t) => {
+  const sb = sandbox(t);
+  claudeSession(sb.home, sb.cwd, 'c-1', 'claude 会话', T0);
+  zcodeSession(sb.home, 'z-1', 'zcode 会话', new Date(T0.getTime() + HOUR));
+  const r = sb.run(['push', '--dry-run']);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout, /候选/);
+  assert.match(r.stdout, /claude 会话/);
+  assert.match(r.stdout, /zcode 会话/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('--session 能找到其他项目目录的 claude 会话', (t) => {
+  const sb = sandbox(t);
+  claudeSession(sb.home, sb.cwd, 'c-local', '当前项目的会话', T0);
+  claudeSession(sb.home, path.join(sb.root, 'other-project'), 'c-remote', '别的项目的会话', T0);
+  const r = sb.run(['push', '--session', 'c-remote', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /别的项目的会话/);
+});
+
+test('--tool zcode 只在 zcode 会话里选', (t) => {
+  const sb = sandbox(t);
+  claudeSession(sb.home, sb.cwd, 'c-1', 'claude 会话', T0);
+  zcodeSession(sb.home, 'z-1', 'zcode 会话', T0);
+  const r = sb.run(['push', '--dry-run', '--tool', 'zcode', '--latest']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /zcode 会话/);
+  assert.doesNotMatch(r.stdout, /claude 会话/);
+});
+
+// ---------- zcode 的消息窗口 ----------
+
+test('zcode 窗口里的用户提问全部保留，不被排在后面的系统通知挤掉', (t) => {
+  const md = postedMarkdown(t, [zRecord('sess_win', 0, [
+    zUser('帮我修登录 bug'),
+    zAssistant('好的', [{ id: 'c1', name: 'Read', input: { file: 'a.js' } }]),
+    zTool('c1', 'file content'),
+    zUser(NOTICE),
+  ], { text: '继续处理' })]);
+  assert.match(md, /帮我修登录 bug/);
+  assert.doesNotMatch(md, /SYSTEM NOTIFICATION/);
+  assert.match(md, /1 次提问/);
+  assert.match(md, /file content/);
+  assert.match(md, /继续处理/);
+  assert.match(md, /\*\*会话同步\*\* · 工具: zcode · 同步于 \d{4}\/\d{1,2}\/\d{1,2}/);
+});
+
+test('zcode 用户消息里跟在系统提醒后面的正文保留', (t) => {
+  const md = postedMarkdown(t, [zRecord('sess_win', 0, [
+    zUser('<system-reminder>\n待办提醒\n</system-reminder>\n\n把结果同步到 multica'),
+  ], { text: '好的' })]);
+  assert.match(md, /把结果同步到 multica/);
+  assert.doesNotMatch(md, /待办提醒/);
+});
+
+test('zcode 多条记录按消息序号归并，不丢早期提问也不重复', (t) => {
+  const m1 = zUser('第一问'), a1 = zAssistant('答一'), m2 = zUser('第二问');
+  const md = postedMarkdown(t, [
+    zRecord('sess_win', 0, [m1, a1, m2], { text: '答二' }),
+    zRecord('sess_win', 0, [m1, a1, m2, zAssistant('答二'), zUser('第三问')], { text: '最后的回复' }),
+  ]);
+  // 头部的"首个请求"一行会重复第一问，所以只数正文
+  const body = md.slice(md.indexOf('\n---\n'));
+  for (const s of ['第一问', '第二问', '第三问', '答一', '答二', '最后的回复']) {
+    assert.equal(body.split(s).length - 1, 1, `${s} 应恰好出现一次`);
+  }
+  assert.doesNotMatch(md, /覆盖范围/);
+});
+
+test('zcode 会话文件只剩最近一段时，头部写明覆盖范围', (t) => {
+  // 窗口从第 97 条消息开始（下标 96），加上最后的响应，共覆盖到第 99 条
+  const md = postedMarkdown(t, [zRecord('sess_win', 96, [zAssistant('接着做'), zUser('最近的问题')], { text: '好的' })]);
+  assert.match(md, /覆盖范围: 第 97–99 条/);
+  assert.match(md, /最近的问题/);
+});
+
+test('sessions 预览取窗口里最早的真实提问', (t) => {
+  const sb = sandbox(t);
+  writeZcode(sb.home, 'sess_win', [zRecord('sess_win', 0, [zUser('帮我修登录 bug'), zAssistant('好的'), zUser(NOTICE)], { text: '继续' })], T0);
+  const r = sb.run(['sessions']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /帮我修登录 bug/);
+});
+
+test('sessions 列表里没有首句预览时说明原因', (t) => {
+  // 空白会让人以为候选不相关；其实只是会话被截断，最近一段里没有用户提问
+  const sb = sandbox(t);
+  writeZcode(sb.home, 'sess_tail', [zRecord('sess_tail', 96, [zAssistant('接着做'), zUser(NOTICE)], { text: '好的' })], T0);
+  const r = sb.run(['sessions']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /sess_tail/);
+  assert.match(r.stdout, /最近一段里没有用户提问/);
+});
+
+// ---------- 上下文压缩之后 ----------
+// 结构取自真实的会话文件。压缩前：滑动窗口（tail），窗口末尾的序号一直在涨；最后一条记录的回复是压缩请求的产物
+// （<analysis>…</analysis><summary>…</summary>）。压缩后：完整窗口（full），消息序号从 0 重新开始，
+// 其中第一条带文字的 user 消息是系统注入的续接摘要。Claude Code 把同一段摘要写成一条 isCompactSummary 的 user 消息。
+const SUMMARY_TEXT = 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. Primary Request and Intent:\n- 评估小伙伴更新的版本\n</summary>';
+const COMPACTION_OUTPUT = '<analysis>逐条梳理对话</analysis>\n<summary>\n1. Primary Request and Intent:\n- 评估小伙伴更新的版本\n</summary>';
+const COMPACTION_PROMPT = [
+  'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.',
+  '- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.',
+  'Your task is to create a detailed summary of the conversation so far, paying close attention to the user’s explicit requests.',
+  'Your entire response must be plain text: an <analysis> block followed by a <summary> block.',
+].join('\n');
+function compactedRecords() {
+  return [
+    // 序号 200–202，回复落在序号 203
+    zRecord('sess_c', 200, [zUser('压缩前的第一问'), zAssistant('压缩前的答一'), zUser('压缩前的第二问')], { text: '压缩前的答二' }),
+    // 压缩请求：窗口是 202–203，回复是摘要本身（序号 204）
+    zRecord('sess_c', 202, [zUser('压缩前的第二问'), zAssistant('压缩前的答二')], { text: COMPACTION_OUTPUT }),
+    // 序号从 0 重新开始：0 是系统消息，1 是续接摘要；回复落在序号 4
+    zRecord('sess_c', 0, [{ role: 'system', content: 's' }, zUser(SUMMARY_TEXT), zAssistant('压缩后的答'), zUser('压缩后的提问')], { text: '最新的回复' }, 'full'),
+  ];
+}
+
+test('zcode 压缩前后的消息按时间顺序排列', (t) => {
+  // 压缩后序号从 0 重新开始：放进同一个序号空间归并的话，序号更小的压缩后消息会排到压缩前的前面
+  const md = postedMarkdown(t, compactedRecords());
+  const body = md.slice(md.indexOf('\n---\n'));
+  const at = (s) => body.indexOf(s);
+  assert.ok(at('压缩前的第一问') >= 0 && at('压缩前的第二问') >= 0 && at('压缩后的提问') >= 0 && at('最新的回复') >= 0, body);
+  assert.ok(at('压缩前的第一问') < at('压缩前的第二问'));
+  assert.ok(at('压缩前的第二问') < at('压缩后的提问'));
+  assert.ok(at('压缩后的提问') < at('最新的回复'));
+});
+
+test('zcode 的续接摘要单独成节，不算用户提问', (t) => {
+  const md = postedMarkdown(t, compactedRecords());
+  // 摘要紧跟在这一节的标题和说明后面，不再挂在"用户"名下
+  assert.match(md, /### 📎 上下文摘要\n\n\*[^\n]*\*\n\nThis session is being continued from a previous conversation/);
+  assert.match(md, /- 首个请求: 压缩前的第一问/);
+  assert.match(md, /- 轮次: 3 次提问/);
+});
+
+test('zcode 压缩请求的回复不作为对话内容，摘要只出现一次', (t) => {
+  const md = postedMarkdown(t, compactedRecords());
+  assert.doesNotMatch(md, /逐条梳理对话/);
+  assert.equal(md.split('评估小伙伴更新的版本').length - 1, 1);
+});
+
+test('zcode 压缩后头部写明两段各自的覆盖范围', (t) => {
+  const md = postedMarkdown(t, compactedRecords());
+  assert.match(md, /- 覆盖范围: 压缩前第 201–204 条、压缩后第 1–5 条消息（会话文件只保留最近一段，更早的内容见“上下文摘要”）/);
+});
+
+test('sessions 预览跳过续接摘要', (t) => {
+  // 压缩前的记录被轮转掉之后，文件里只剩压缩后的记录：首句预览不能是那段摘要的套话
+  const sb = sandbox(t);
+  writeZcode(sb.home, 'sess_c', compactedRecords().slice(2), T0);
+  const r = sb.run(['sessions']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /压缩后的提问/);
+  assert.doesNotMatch(r.stdout, /This session is being continued/);
+});
+
+test('sessions 预览里只剩摘要时说明原因，不拿摘要充数', (t) => {
+  const sb = sandbox(t);
+  writeZcode(sb.home, 'sess_c', [zRecord('sess_c', 0, [zUser(SUMMARY_TEXT), zAssistant('压缩后的答')], { text: '继续' }, 'full')], T0);
+  const r = sb.run(['sessions']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /最近一段里没有用户提问/);
+  assert.doesNotMatch(r.stdout, /This session is being continued/);
+});
+
+test('zcode 重新生成最后一条回复时，被放弃的回复不出现在记录里', (t) => {
+  // 本机的会话文件里没有见过回退重发的记录，这里按"重发的窗口与已有消息完全相同"来构造。
+  // 如果把序号倒退一律当成新的一代，同一段对话就会被重复一遍
+  const u1 = zUser('第一问'), a1 = zAssistant('答一'), u2 = zUser('第二问');
+  const md = postedMarkdown(t, [
+    zRecord('sess_r', 0, [u1, a1, u2], { text: '被放弃的答二' }),
+    zRecord('sess_r', 0, [u1, a1, u2], { text: '重新生成的答二' }),
+  ]);
+  assert.match(md, /重新生成的答二/);
+  assert.doesNotMatch(md, /被放弃的答二/);
+  const body = md.slice(md.indexOf('\n---\n'));
+  for (const s of ['第一问', '答一', '第二问']) assert.equal(body.split(s).length - 1, 1, `${s} 应恰好出现一次`);
+});
+
+test('zcode 回退到更早的位置重发时，不另起一代，撤回的消息作废', (t) => {
+  const u1 = zUser('第一问'), a1 = zAssistant('答一'), u2 = zUser('第二问');
+  const md = postedMarkdown(t, [
+    zRecord('sess_r', 0, [u1, a1, u2, zAssistant('原来的答二'), zUser('被撤回的第三问')], { text: '原来的答三' }),
+    zRecord('sess_r', 0, [u1, a1, u2], { text: '重新生成的答二' }),
+  ]);
+  const body = md.slice(md.indexOf('\n---\n'));
+  for (const s of ['第一问', '答一', '第二问']) assert.equal(body.split(s).length - 1, 1, `${s} 应恰好出现一次`);
+  assert.match(body, /重新生成的答二/);
+  for (const s of ['原来的答二', '被撤回的第三问', '原来的答三']) assert.equal(body.includes(s), false, `${s} 已被撤回`);
+});
+
+test('claude 的续接摘要单独成节，不算用户提问', (t) => {
+  const sb = sandbox(t);
+  const dir = claudeDirFor(sb.home, sb.cwd);
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'c-1.jsonl');
+  fs.writeFileSync(f, [
+    JSON.stringify({ type: 'user', cwd: sb.cwd, sessionId: 'c-1', message: { role: 'user', content: '最初的问题' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '最初的回答' }] } }),
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'auto' }, cwd: sb.cwd, sessionId: 'c-1' }),
+    JSON.stringify({ type: 'user', isCompactSummary: true, cwd: sb.cwd, sessionId: 'c-1', message: { role: 'user', content: SUMMARY_TEXT } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '压缩后的回答' }] } }),
+  ].join('\n') + '\n');
+  fs.utimesSync(f, T0, T0);
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /### 📎 上下文摘要/);
+  assert.match(r.stdout, /- 首个请求: 最初的问题/);
+  assert.match(r.stdout, /- 轮次: 1 次提问/);
+  const list = sb.run(['sessions']);
+  assert.match(list.stdout, /最初的问题/);
+  assert.doesNotMatch(list.stdout, /This session is being continued/);
+});
+
+test('zcode 压缩请求的指令不作为用户发言', (t) => {
+  // 实测：压缩请求在窗口末尾插入一条角色为 user 的指令（总条数因此 +1），排在最后的系统提醒之前
+  const sys = { role: 'system', content: '提醒' };
+  const md = postedMarkdown(t, [
+    zRecord('sess_p', 0, [zUser('第一问'), zAssistant('答一'), zUser('再问一句'), sys], { text: '答二' }),
+    zRecord('sess_p', 1, [zAssistant('答一'), zUser('再问一句'), zUser(COMPACTION_PROMPT), sys], { text: COMPACTION_OUTPUT }),
+    zRecord('sess_p', 0, [sys, zUser(SUMMARY_TEXT), zAssistant('压缩后的答')], { text: '最新的回复' }, 'full'),
+  ]);
+  assert.doesNotMatch(md, /Respond with TEXT ONLY/);
+  assert.match(md, /- 轮次: 2 次提问/);
+});
+
+test('zcode 压缩请求改写窗口末尾而总条数不变时，不另起一代', (t) => {
+  // 实测压缩请求会改写窗口末尾（同一序号上的消息变了）。这里构造总条数没有增加的情形：
+  // 如果把"重叠部分对不上"一律当成序号重新开始，压缩前的最后一段对话就会被重复一遍
+  const sys = { role: 'system', content: '提醒' };
+  const md = postedMarkdown(t, [
+    zRecord('sess_p', 0, [zUser('第一问'), zAssistant('答一'), zUser('再问一句'), sys], { text: '答二' }),
+    zRecord('sess_p', 1, [zAssistant('答一'), zUser('再问一句'), zUser(COMPACTION_PROMPT)], { text: COMPACTION_OUTPUT }),
+    zRecord('sess_p', 0, [sys, zUser(SUMMARY_TEXT), zAssistant('压缩后的答')], { text: '最新的回复' }, 'full'),
+  ]);
+  const body = md.slice(md.indexOf('\n---\n'));
+  for (const s of ['第一问', '答一', '再问一句', '压缩后的答']) assert.equal(body.split(s).length - 1, 1, `${s} 应恰好出现一次`);
+  assert.doesNotMatch(md, /Respond with TEXT ONLY/);
+  assert.match(md, /### 📎 上下文摘要/);
+});
+
+test('sessions 预览跳过压缩请求的指令', (t) => {
+  const sb = sandbox(t);
+  writeZcode(sb.home, 'sess_p', [zRecord('sess_p', 96, [zAssistant('接着做'), zUser(COMPACTION_PROMPT)], { text: COMPACTION_OUTPUT })], T0);
+  const r = sb.run(['sessions']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /最近一段里没有用户提问/);
+  assert.doesNotMatch(r.stdout, /Respond with TEXT ONLY/);
+});
+
+// ---------- 发布前给疑似密钥打码 ----------
+// 实测：Multica agent run 里 agent 执行了 cat "$MULTICA_TASK_ENV_FILE"，输出里的 MULTICA_TOKEN 进了会话记录，
+// 工具输出哪怕截断到 300 字符也足够带出令牌，于是被原样发到了 issue 上
+
+test('工具输出里的 Multica 令牌被打码，输出里说明打码了几处', (t) => {
+  const sb = sandbox(t);
+  writeZcode(sb.home, 'sess_leak', [zRecord('sess_leak', 0, [
+    zUser('看一下任务环境'),
+    zAssistant('好的', [{ id: 'c1', name: 'Bash', input: { command: 'cat "$MULTICA_TASK_ENV_FILE"' } }]),
+    zTool('c1', '{"active":true,"env":{"MULTICA_TASK_ID":"01a2419e-7696-71c2-bd47-412f663b5d04","MULTICA_TASK_SLOT":"0","MULTICA_TOKEN":"mat_b2faa408b6feb752cd3'),
+    zAssistant('找到了任务 id'),
+  ], { text: 'done' })], T0);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1']);
+  assert.equal(r.status, 0, r.stderr);
+  const md = comments(sb)[0].content['content-file'];
+  assert.doesNotMatch(md, /mat_b2faa408/);
+  assert.match(md, /"MULTICA_TOKEN":"\[已打码\]/);
+  assert.match(md, /"MULTICA_TASK_ID":"01a2419e-7696-71c2-bd47-412f663b5d04"/, '任务 id 不是密钥，要保留');
+  assert.match(r.stdout, /疑似密钥/);
+  // 预览阶段就要看得到，发布前能发现
+  const d = sb.run(['push', '--latest', '--issue', 'ISSUE-1', '--dry-run']);
+  assert.match(d.stdout, /疑似密钥/);
+  assert.doesNotMatch(d.stdout, /mat_b2faa408/);
+});
+
+test('已知前缀的令牌、私钥块、Bearer、JWT 都会打码', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1'], [
+    '# 排障记录',
+    'curl 用的是 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+    '另一个接口的 token: Bearer QmFzTYXlzNDU2Nzg5MDEyMzQ1Njc4OWFiY2RlZmdoaWo',
+    '模型密钥 sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    '另一个 sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ',
+    'GitHub 令牌 ghp_abcdefghijklmnopqrstuvwxyz0123456789012345',
+    '智谱风格的密钥 0123456789abcdef0123456789abcdef.AbCdEfGhIjKlMnOp',
+    '```',
+    '-----BEGIN RSA PRIVATE KEY-----',
+    'MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn+ygWyF8PkmkyVhjLZClYOv3OtdhSMs5B0',
+    'dYF0XV4eF4Xe5H7pQn0mT0jP0oV1cXyQwErTyUiOpAsDfGhJkLzXcVbNmAs3Qw',
+    '-----END RSA PRIVATE KEY-----',
+    '```',
+    '下面这行是普通文字，task-management-dashboard-20241105-release-notes 不该被动到',
+    '',
+  ].join('\n')));
+  assert.equal(r.status, 0, r.stderr);
+  const md = comments(sb)[0].content['content-file'];
+  for (const secret of ['eyJhbGciOiJIUzI1NiIs', 'QmFzTYXlzNDU2Nzg5', 'sk-proj-abcdef', 'sk-ant-api03', 'ghp_abcdef', '0123456789abcdef0123456789abcdef.AbCdEfGh', 'MIIEowIBAAKCAQEA', 'dYF0XV4eF4Xe5H7p']) {
+    assert.equal(md.includes(secret), false, `${secret} 不该原样出现`);
+  }
+  assert.equal(md.split('[已打码]').length - 1, 7);
+  assert.match(md, /Authorization: Bearer \[已打码\]/);
+  assert.match(md, /token: Bearer \[已打码\]/);
+  assert.match(md, /-----BEGIN RSA PRIVATE KEY-----\[已打码\]-----END RSA PRIVATE KEY-----/);
+  assert.match(md, /task-management-dashboard-20241105-release-notes 不该被动到/);
+  // 输出里说明打了几处、分别是哪几类
+  assert.match(r.stdout, /内容里有 7 处疑似密钥，已打码（[^]*JWT ×1[^]*Bearer 令牌 ×1/);
+});
+
+test('名字像密钥、值像随机串的赋值会打码；代码标识符、id 和短口令不动', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1'], [
+    'DATABASE_PASSWORD=Zx9kQ2mV7pL4wR8t',
+    '"api_key": "AK9fab7c1d2e3f4a5b6c7d8e9f0a1b2c3d"',
+    '报错在 config.database.password, 这一行',
+    'const token = process.env.MULTICA_TOKEN',
+    '"token_id":"01a2419e-7696-71c2-bd47-412f663b5d04"',
+    'password = "hunter2"',
+    '',
+  ].join('\n')));
+  assert.equal(r.status, 0, r.stderr);
+  const md = comments(sb)[0].content['content-file'];
+  assert.match(md, /DATABASE_PASSWORD=\[已打码\]/);
+  assert.match(md, /"api_key": "\[已打码\]"/);
+  assert.equal(md.includes('Zx9kQ2mV7pL4wR8t'), false);
+  assert.equal(md.includes('AK9fab7c1d2e3f4a5b6c7d8e9f0a1b2c3d'), false);
+  assert.match(md, /报错在 config\.database\.password, 这一行/);
+  assert.match(md, /const token = process\.env\.MULTICA_TOKEN/);
+  assert.match(md, /"token_id":"01a2419e-7696-71c2-bd47-412f663b5d04"/);
+  assert.match(md, /password = "hunter2"/);
+});
+
+// ---------- Claude Code 的系统提示不计入提问 ----------
+
+test('claude 加载 skill 时的系统提示不算用户提问', (t) => {
+  // 实测：Claude Code 加载 skill 时会把 "Base directory for this skill: …" 作为一条 user 消息写进记录
+  const sb = sandbox(t);
+  const dir = claudeDirFor(sb.home, sb.cwd);
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'c-1.jsonl');
+  fs.writeFileSync(f, [
+    JSON.stringify({ type: 'user', cwd: sb.cwd, sessionId: 'c-1', message: { role: 'user', content: 'You are running as a local coding agent for a Multica workspace.' } }),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'Base directory for this skill: /Users/u/.claude/skills/multica-sync' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '开始处理' }] } }),
+  ].join('\n') + '\n');
+  fs.utimesSync(f, T0, T0);
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /- 轮次: 1 次提问/);
+  assert.doesNotMatch(r.stdout, /Base directory for this skill/);
+  assert.match(r.stdout, /开始处理/);
+});
+
+// ---------- 自动选中当前会话 ----------
+
+test('设置了 ZCODE_SESSION_ID 时自动选中当前会话', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_a', '甲会话的提问', T0);
+  zcodeSession(sb.home, 'sess_b', '乙会话的提问', new Date(T0.getTime() + HOUR));
+  const r = sb.run(['push', '--dry-run'], { ZCODE_SESSION_ID: 'sess_a' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /ZCODE_SESSION_ID/);
+  assert.match(r.stdout, /甲会话的提问/);
+  assert.doesNotMatch(r.stdout, /乙会话的提问/);
+  const list = sb.run(['sessions'], { ZCODE_SESSION_ID: 'sess_a' });
+  assert.match(list.stdout.split('\n').find(l => l.includes('sess_a')), /当前会话/);
+});
+
+test('环境变量指向的会话找不到时直接报错，不换成别的会话', (t) => {
+  // ZCode 会在会话文件变大后重写它，期间文件短暂不存在；这时如果静默退回候选，就会把别的会话发出去
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_other', '另一个会话的提问', T0);
+  const r = sb.run(['push', '--dry-run'], { ZCODE_SESSION_ID: 'sess_missing' });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /ZCODE_SESSION_ID/);
+  assert.match(r.stderr, /sess_missing/);
+  assert.doesNotMatch(r.stdout, /另一个会话的提问/);
+});
+
+test('环境变量指向的会话找不到时，带 --yes 也不会调用 multica', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_other', '另一个会话的提问', T0);
+  sb.state({ reply: { 'issue create': { id: 'ISSUE-NEW' } } });
+  const r = sb.run(['push', '--yes'], { ZCODE_SESSION_ID: 'sess_missing' });
+  assert.notEqual(r.status, 0);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('环境变量指向子 agent 会话时明确提示，而不是静默退回', (t) => {
+  // 被派来代做同步的子 agent 也有 ZCODE_SESSION_ID，但值是它自己的会话；子 agent 会话不是同步对象
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_subagent_agent_x', '子 agent 的任务', T0);
+  zcodeSession(sb.home, 'sess_main', '主会话的提问', new Date(T0.getTime() + HOUR));
+  const r = sb.run(['push', '--dry-run'], { ZCODE_SESSION_ID: 'sess_subagent_agent_x' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /子 agent 会话/);
+  assert.doesNotMatch(r.stdout, /已按环境变量/);
+  assert.match(r.stdout, /主会话的提问/);
+});
+
+test('sessions 列表里的会话 id 与预览头部的一致', (t) => {
+  // zcode 的文件名带 model-io- 前缀，列表里如果直接显示文件名，会让人以为是另一个会话
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_a', '甲会话的提问', T0);
+  const list = sb.run(['sessions']);
+  assert.match(list.stdout, /sess_a/);
+  assert.doesNotMatch(list.stdout, /model-io-/);
+  const r = sb.run(['push', '--dry-run', '--latest']);
+  assert.match(r.stdout, /- 会话: `sess_a`/);
+  // 列表里显示的 id 要能直接拿去 --session
+  const byId = sb.run(['push', '--session', 'sess_a', '--dry-run']);
+  assert.equal(byId.status, 0, byId.stderr);
+  assert.match(byId.stdout, /甲会话的提问/);
+});
+
+// ---------- 在 Multica agent run 内 ----------
+
+test('在评论触发的 Multica run 内自动带上 --parent', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('member', MEMBER),
+    'issue subscriber list': [sub('member', MEMBER)],
+    'issue runs': [ownRun],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']), { MULTICA_TASK_ID: 'task-1' });
+  assert.equal(r.status, 0, r.stderr);
+  const i = comments(sb)[0].args.indexOf('--parent');
+  assert.equal(comments(sb)[0].args[i + 1], 'comment-9');
+});
+
+test('--own-run 允许记录到本次 run 自己的 agent issue', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('agent', AGENT),
+    'issue subscriber list': [sub('agent', AGENT), sub('member', MEMBER)],
+    'issue runs': [ownRun],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ID: 'task-1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 1);
+  const i = comments(sb)[0].args.indexOf('--parent');
+  assert.equal(comments(sb)[0].args[i + 1], 'comment-9');
+});
+
+test('--own-run 在 issue 上还有别的 agent 时拒绝', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('agent', AGENT),
+    'issue subscriber list': [sub('agent', AGENT), sub('agent', OTHER_AGENT), sub('member', MEMBER)],
+    'issue runs': [ownRun],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ID: 'task-1' });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /agent 订阅者/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('--own-run 在 assignee 是别的 agent 时拒绝', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('agent', OTHER_AGENT),
+    'issue subscriber list': [sub('member', MEMBER)],
+    'issue runs': [ownRun],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ID: 'task-1' });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /assignee/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('--own-run 在 run 之外拒绝', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('agent', AGENT),
+    'issue subscriber list': [sub('agent', AGENT), sub('member', MEMBER)],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /MULTICA_TASK_ID/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('--own-run 在当前任务不是该 issue 的 run 时拒绝', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('agent', AGENT),
+    'issue subscriber list': [sub('agent', AGENT), sub('member', MEMBER)],
+    'issue runs': [ownRun],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ID: 'task-other' });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /issue runs/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('--own-run 在 squad 认领的 issue 上拒绝', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('squad', 'squad-0001'),
+    'issue subscriber list': [sub('member', MEMBER)],
+    'issue runs': [ownRun],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ID: 'task-1' });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /squad/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('在 Multica agent run 内发布后不写目录绑定', (t) => {
+  // 实测：agent run 的工作目录是每个任务一份的临时目录，run 里同步一次就多一条绑定，links.json 里会越积越多。
+  // 绑定是给人在自己的项目目录里重复同步用的
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('member', MEMBER)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']), { MULTICA_TASK_ID: 'task-1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 1);
+  assert.equal(stateMentionsCwd(sb), false);
+});
+
+// ---------- 桌面版 run 的任务环境文件 ----------
+// 实测（Multica 桌面版的 daemon + Claude Code runtime）：agent 的 shell 里没有 MULTICA_TASK_ID，只有 MULTICA_TASK_ENV_FILE，
+// 它指向一个 JSON 文件 {"active":true,"env":{"MULTICA_TASK_ID":…,"MULTICA_TOKEN":…}}；任务结束后文件被清成 {"active":false}
+function taskEnvFile(sb, data) {
+  const f = path.join(sb.root, 'task-env.json');
+  fs.writeFileSync(f, JSON.stringify(data));
+  return f;
+}
+
+test('没有 MULTICA_TASK_ID 时从 MULTICA_TASK_ENV_FILE 里取任务 id，自动带上 --parent', (t) => {
+  const sb = sandbox(t);
+  const f = taskEnvFile(sb, { active: true, env: { MULTICA_TASK_ID: 'task-1', MULTICA_TOKEN: 'mat_filesecret9876543210' } });
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('member', MEMBER)], 'issue runs': [ownRun] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']), { MULTICA_TASK_ENV_FILE: f });
+  assert.equal(r.status, 0, r.stderr);
+  const i = comments(sb)[0].args.indexOf('--parent');
+  assert.equal(comments(sb)[0].args[i + 1], 'comment-9');
+});
+
+test('--own-run 在只有 MULTICA_TASK_ENV_FILE 的 run 内放行，文件里的令牌不出现在输出里', (t) => {
+  const sb = sandbox(t);
+  const f = taskEnvFile(sb, { active: true, env: { MULTICA_TASK_ID: 'task-1', MULTICA_TOKEN: 'mat_filesecret9876543210' } });
+  sb.state({ reply: { 'issue get': issueGet('agent', AGENT), 'issue subscriber list': [sub('agent', AGENT), sub('member', MEMBER)], 'issue runs': [ownRun] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ENV_FILE: f });
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(comments(sb).length, 1);
+  assert.doesNotMatch(r.stdout + r.stderr, /mat_filesecret/);
+});
+
+test('任务环境文件已失效时不当作在 run 内', (t) => {
+  const sb = sandbox(t);
+  const f = taskEnvFile(sb, { active: false });
+  sb.state({ reply: { 'issue get': issueGet('agent', AGENT), 'issue subscriber list': [sub('agent', AGENT)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ENV_FILE: f });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /MULTICA_TASK_ID/);
+  assert.equal(comments(sb).length, 0);
+});
