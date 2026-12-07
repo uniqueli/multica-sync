@@ -19,7 +19,7 @@ description: >-
 
 ## 步骤
 
-**1. 确认工具可用。** 运行 `multica-sync version`，输出须为 v1.0.0 或更高。命令找不到时：知道装在哪就用
+**1. 确认工具可用。** 运行 `multica-sync version`，输出须为 v1.0.1 或更高。命令找不到时：知道装在哪就用
 那个绝对路径代替下文的 `multica-sync`；没装就 `npm i -g multica-sync`，或把下文的 `multica-sync` 换成
 `npx multica-sync@latest`。版本更低时先升级再继续，旧版本会静默忽略不认识的参数。
 
@@ -67,20 +67,34 @@ issue 上有别的 agent 时工具会拒绝。
 
 ## 工具拒绝发布时
 
-拒绝是为了不触发 agent。不要绕过，按表里处理：
+拒绝是为了不触发 agent，不要绕过。按输出里的原因处理：
 
 | 输出里的原因 | 处理 |
 |---|---|
-| assignee 是 agent 或 squad | 换一个 issue，或让用户先 `multica issue assign <id> --to <用户名字>` |
-| 有 agent 订阅者 | 先向用户确认意图 |
-| `--own-run` 开头 | 不在该 issue 的 run 内，或 issue 上还有别的 agent：换目标 |
+| issue 上有 agent（assignee 是 agent 或 squad，或有 agent 订阅者） | 按下面"目标 issue 上有 agent"处理 |
+| `--own-run` 开头 | 不在 run 内，或不是本次 run 自己的 issue：去掉 `--own-run` 重新预览 |
 | 将新建 issue 并发布 | 缺 `--yes`：先把预览给用户确认，再加上 |
+
+**目标 issue 上有 agent。** 输出里除了原因，还有"可以这样做"：带完整参数的命令，是这次的参数换了个目标。
+工具给了两条路：
+
+- **换一个目标**（发到另一个人认领、没有 agent 订阅的 issue，或用 `--new` 新建一个 issue 专门存）。两条命令都不会触发 agent
+- **一定要发到这个 issue**（把 assignee 换成人、取消 agent 的订阅）。这些命令会改变别人的自动化：用户明确让你代做才执行，
+  做完后从预览开始原样重跑；否则把命令原样给用户，等用户处理
+
+**换目标也是发布，第 3 步的要求不变：用户看过预览并同意之后才发。** 等不到用户同意就停在预览，不要因为"用户没点名 issue"
+或"用户不在线"就自己定目标发出去。按用户有没有点名这个 issue 决定怎么走：
+
+- **用户点名了**（`--issue` 是用户给的）：把原因和这两条路告诉用户，等用户选。选定之前不发布，也不自己换目标
+- **用户没点名**（用的是当前目录绑定的 issue）：用 `--new` 那条命令预览，把原因、预览和"也可以换一个 issue"一起给用户看，
+  等用户选。用户同意新建，就去掉 `--dry-run`、加上 `--yes` 发布；要换别的 issue，就用 `--issue <id>` 重新预览
 
 ## 其他参数
 
-`--latest` 多候选时取最新的一个 · `--summary-only` 只发摘要 · `--no-tool-results` 不带工具输出（默认带）·
-`--tool-result-chars N` 工具输出截断长度（默认 300）· `--inline` 强制全文内联 · `--title` `--project` 新建 issue 的
-标题（自动加 `[sync]` 前缀）和归属项目 · `--tool auto|claude|zcode` 限定会话来源（`push` 和 `sessions` 都可用）。
+`--latest` 多候选时取最新的一个 · `--new` 这次新建一个 issue 发布，不看当前目录的绑定 · `--summary-only` 只发摘要 ·
+`--no-tool-results` 不带工具输出（默认带）· `--tool-result-chars N` 工具输出截断长度（默认 300）· `--inline` 强制全文内联 ·
+`--title` `--project` 新建 issue 的标题（自动加 `[sync]` 前缀）和归属项目 · `--tool auto|claude|zcode` 限定会话来源
+（`push` 和 `sessions` 都可用）。
 6000 字符以内内联发布，更长走"摘要 + 附件"，附件失败自动降级为内联全文。
 
 ## 前置条件

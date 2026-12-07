@@ -3,8 +3,8 @@
 把本地 AI 编码会话（Claude Code / ZCode / 任意 markdown / jsonl）同步到 Multica issue，
 以**纯记录评论**形式呈现，同步不会触发任何 agent：
 
-1. 向已有 issue 发布前检查 assignee 和订阅者：assignee 是 agent / squad，或挂着 agent 订阅者 → 拒绝并给出处理命令；
-   查不到订阅者时同样拒绝。`--dry-run` 指向已有 issue 时会做同样的检查并把结果写进预览
+1. 向已有 issue 发布前检查 assignee 和订阅者：assignee 是 agent / squad，或挂着 agent 订阅者 → 拒绝，
+   并列出走得通的做法（见"被拒绝时"）；查不到订阅者时同样拒绝。`--dry-run` 指向已有 issue 时会做同样的检查并把结果写进预览
 2. 新建的 issue 不分配 assignee；非交互环境新建前必须带 `--yes`，发布失败自动把新 issue 置为 cancelled
 3. 会话内容里的提及都会被打断，不形成 mention：`@名字`，以及会话里抄来的 `[@名字](mention://…)` 链接
    （平台按链接目标识别提及，所以链接目标不会原样发出去）
@@ -32,6 +32,7 @@ multica-sync push --session <id>               # 同一命令去掉 --dry-run
 
 multica-sync push --file ./chat.md --dry-run   # 同步本地聊天记录（.md 原样；.jsonl 自动识别 claude / zcode）
 multica-sync push --file ./chat.md --yes       # 当前目录没绑定 issue 时会新建，非交互环境需 --yes
+multica-sync push --title <标题> --new --yes   # 这次新建一个 issue 发布，不看当前目录绑定的 issue
 
 multica-sync status                           # 当前目录关联状态
 multica-sync link <issue-id>                  # 手动关联 / unlink 解除
@@ -40,9 +41,25 @@ multica-sync link <issue-id>                  # 手动关联 / unlink 解除
 同一目录重复 push 会续用同一个 issue；超过 6000 字符自动转为"摘要评论 + 完整会话附件"，
 附件失败自动降级为内联全文。
 
-push 常用参数：`--latest`（多候选时取最新）、`--issue`、`--title`、`--project`、`--summary-only`、
-`--no-tool-results`（默认带工具输出：成功的截断到 300 字符，失败的保留 2000 字符）、`--tool-result-chars N`、
-`--inline`（强制全文内联）、`--tool auto|claude|zcode`。完整说明：`multica-sync help push`。
+push 常用参数：`--latest`（多候选时取最新）、`--issue`、`--new`（这次新建一个 issue 发布）、`--title`、`--project`、
+`--summary-only`、`--no-tool-results`（默认带工具输出：成功的截断到 300 字符，失败的保留 2000 字符）、
+`--tool-result-chars N`、`--inline`（强制全文内联）、`--tool auto|claude|zcode`。完整说明：`multica-sync help push`。
+
+## 被拒绝时
+
+目标 issue 上有 agent 时工具不会发布。输出里除了原因，还有"可以这样做"——带完整参数的命令，是这次的参数换了个目标，
+原样就能跑：
+
+1. **换一个目标**（不会触发 agent）：发到另一个人认领、没有 agent 订阅的 issue，或者用 `--new` 新建一个 issue 专门存这份记录
+2. **一定要发到这个 issue**：先做完列出的命令（把 assignee 换成人、取消 agent 的订阅），再从预览开始原样重跑。
+   这会改变别人的自动化，动之前先和相关的人确认
+
+两点容易踩的：
+
+- agent 被指派或在 issue 上跑过之后会一直是订阅者，所以只把 assignee 换成人还会被拦，取消订阅之后才会放行
+- 如果你其实是想让 agent 接着这段会话干活，那是另一件事：先按第 1 种把会话发出去，再主动指派，见"会话接手"
+
+取消订阅的命令用 `--user-id <uuid>`（精确匹配），agent 的名字跟在行尾的注释里。
 
 ## 各工具形态
 
@@ -60,7 +77,8 @@ Multica 的 agent run 里带有 `MULTICA_TASK_ID`，或者（桌面版实测）�
 - 评论触发的 run 只能回复到触发评论下，工具会按本次 run 的记录自动带上 `--parent`，不用自己找评论 id
 - 目标 issue 是人力认领且没有 agent 订阅的：照常发布
 - 目标是本次 run 自己正在处理的 agent issue：加 `--own-run`。它只放行"本次 run 的 agent 是这个 issue 上
-  唯一的 agent"——assignee 是别的 agent、挂着别的 agent 订阅者、issue 或 run 属于 squad，都会拒绝
+  唯一的 agent"——assignee 是别的 agent、挂着别的 agent 订阅者、issue 或 run 属于 squad，都会拒绝。
+  被拒绝时只列出换目标的做法：issue 上的人和订阅不由 run 里的 agent 去改
 - 不写目录绑定：agent run 的工作目录是每个任务一份的临时目录，绑定它没有意义
 
 ```bash
@@ -78,6 +96,17 @@ multica issue comment add <issue-id> --content "接上文，继续把 XX 改完"
 
 注意：assign / mention 即触发（消耗额度）；长会话若走了附件形式，评论里写明"读附件完整会话"。
 不触发是默认状态，主动 assign 就是解除——同一机制的两面。
+
+## 1.0.1 的变化
+
+- 被拒绝时说明原因之外，还列出走得通的做法（见"被拒绝时"）：换一个 issue、用 `--new` 新建一个 issue 专门存，
+  以及一定要发到这个 issue 时要先做完的命令。1.0.0 只给一句"先确认队友意图"
+- `--new`：这次新建一个 issue 发布，不看当前目录的绑定
+- 被拒绝时显示每个 agent 订阅者的名字（按 id 查），取消订阅的命令用 `--user-id`（精确匹配），整行可以直接复制执行。
+  1.0.0 只显示一串 id，提示里的 `<agent名>` 无从填起
+- agent 认领的 issue：说明只把 assignee 换成人还会被拦（agent 仍是订阅者）。1.0.0 的提示只让换 assignee，
+  照做之后会再被拦一次
+- 头部的"首个请求"一行也清洗提及：短会话和 `--summary-only` 是把头部原样发出去的，1.0.0 只清洗正文
 
 ## 相对 v0.2.0 的变化
 

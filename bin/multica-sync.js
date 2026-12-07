@@ -3,9 +3,10 @@
  * multica-sync — 把本地 AI 编码会话 / 聊天记录同步到 Multica issue（纯记录，不触发 agent）
  *
  * 用法:
- *   multica-sync push [--session ID | --file PATH | --latest] [--issue ID] [--parent COMMENT-ID]
+ *   multica-sync push [--session ID | --file PATH | --latest] [--issue ID | --new] [--parent COMMENT-ID]
  *                     [--title T] [--project ID] [--summary-only] [--no-tool-results]
  *                     [--tool-result-chars N] [--inline] [--own-run] [--dry-run] [--yes]
+ *                     被拒绝（目标 issue 上有 agent）时，输出里会列出走得通的做法
  *   multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode]
  *   multica-sync status | link <issue-id> | unlink | init | help [push] | version
  */
@@ -16,7 +17,7 @@ const path = require('path');
 const readline = require('readline');
 const { execFileSync } = require('child_process');
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const ZWSP = '\u200b'; // 零宽空格：打断 @mention，防止误触发 agent
 const INLINE_LIMIT = 6000; // 超过则摘要+附件（附件失败自动回退内联）
 const STATE_DIR = path.join(os.homedir(), '.multica-sync');
@@ -361,14 +362,15 @@ function formatResult(t, chars) {
 function renderMarkdown(sess, { summaryOnly, toolResults = true, toolResultChars = 300 }) {
   const users = sess.turns.filter(t => t.role === 'user');
   const tools = sess.turns.filter(t => t.role === 'tool');
-  const toolNames = [...new Set(tools.map(t => t.text.slice(2, t.text.indexOf('('))))];
+  const toolNames = [...new Set(tools.map(t => t.text.slice(2, t.text.indexOf('(')).trim()))];
   const head = [
     `**会话同步** · 工具: ${sess.tool} · 同步于 ${new Date().toLocaleString('zh-CN')}`,
     '',
     `- 会话: \`${sess.sessionId}\``,
     `- 轮次: ${users.length} 次提问 / ${sess.turns.filter(t => t.role === 'assistant').length} 次回复`,
     tools.length ? `- 工具调用: ${tools.length} 次 (${toolNames.slice(0, 6).join(', ')}${toolNames.length > 6 ? '…' : ''})` : '',
-    `- 首个请求: ${firstLine(stripTags(users[0] && users[0].text), 80) || '(空)'}`,
+    // 头部也会把第一条提问复述一遍：短会话和 --summary-only 是把头部原样发出去的，这里的提及同样要打断
+    `- 首个请求: ${firstLine(cleanMentions(stripTags(users[0] && users[0].text)), 80) || '(空)'}`,
     sess.coverage ? `- 覆盖范围: ${sess.coverage}（会话文件只保留最近一段，更早的内容${sess.turns.some(t => t.role === 'summary') ? '见“上下文摘要”' : '不在其中'}）` : '',
     ''
   ].filter(x => x !== undefined).join('\n');
@@ -403,6 +405,16 @@ function readIssueAgents(issueId) {
   const agentSubscribers = list.filter(s => (s.user_type || s.type || s.kind || s.subscriber_type) === 'agent');
   return { assigneeType: detail.assignee_type, assigneeId: detail.assignee_id, agentSubscribers };
 }
+// 订阅者记录里只有 user_id。按 id 查 agent 的名字：被拦下时得让人知道是哪个 agent。
+// 查不到、或查到的不是这个 id，返回 null（agent get 的返回里 name 可能带换行，压成一行）
+function agentName(id) {
+  if (!id) return null;
+  const r = multicaTry(['agent', 'get', id, '--output', 'json']);
+  const d = r.ok ? parseLine(r.out) : null;
+  const a = d && (d.data || d);
+  const name = a && a.id === id && typeof a.name === 'string' ? a.name.replace(/\s+/g, ' ').trim() : '';
+  return name || null;
+}
 // 当前进程在 Multica agent run 内时的任务 id。daemon 的说明是注入 MULTICA_TASK_ID；但桌面版的 run 里实测只有
 // MULTICA_TASK_ENV_FILE——一个 JSON 文件 {"active":true,"env":{"MULTICA_TASK_ID":…,"MULTICA_TOKEN":…}}，任务结束后
 // 被清成 {"active":false}。环境变量没有时就从这个文件里取；只取任务 id，文件里的令牌不输出也不用
@@ -426,29 +438,79 @@ function currentRun(issueId) {
   const runs = Array.isArray(d) ? d : ((d && (d.runs || d.data)) || []);
   return { taskId: id, run: runs.find(x => x && x.id === id) || null };
 }
-// 返回发布会被拒绝的原因，可以发布时返回 null。
-// ownRun（--own-run）：允许 run 里的 agent 把记录发到自己这个 issue 上，但只放行"它是该 issue 上唯一的 agent"
+// 返回 null（可以发布），或者 { text, onTarget, fix }：
+//   text     拒绝的原因
+//   onTarget 原因是不是"这个 issue 上有 agent"。是的话记录还有别的去处可换（见 waysForward）；
+//            参数用错、读不到 issue 时没有"换个目标"可言
+//   fix      一定要发到这个 issue 时得先做完的事（命令行）。
+// ownRun（--own-run）：允许 run 里的 agent 把记录发到自己这个 issue 上，但只放行"它是该 issue 上唯一的 agent"。
+// run 里的 agent 不替人改 issue 上的人和订阅，这时 fix 为空
 function safetyRefusal(issueId, ownRun) {
   const a = readIssueAgents(issueId);
-  if (a.error) return a.error;
-  const reassign = `先 \`multica issue assign ${issueId} --to <你的名字>\` 或换一个 issue。`;
+  if (a.error) return { text: a.error, onTarget: false, fix: [] };
+  // 订阅者记录里只有 user_id：显示成名字，每个订阅者配一条可直接执行的取消订阅命令。
+  // 命令用 --user-id：精确匹配，也不用管名字里的空格和特殊字符（--user <名字> 是模糊匹配）；
+  // 名字放在行尾的注释里，整行可以直接复制执行
+  const describe = (x) => {
+    const name = x.name || agentName(x.user_id);
+    return {
+      label: name || x.id || x.user_id,
+      cmd: `multica issue subscriber remove ${issueId} ${x.user_id ? `--user-id ${x.user_id}` : '--user <agent名>'}${name ? `   # ${name}` : ''}`,
+    };
+  };
+  const reassignCmd = `multica issue assign ${issueId} --to <你的名字>`;
+  const unsubCmds = (list) => list.map(x => describe(x).cmd);
+  // 拦人的订阅者：人的流程里是全部 agent 订阅者；--own-run 里去掉本次 run 自己的 agent
   let others = a.agentSubscribers;
   if (ownRun) {
     const { taskId: task, run } = currentRun(issueId);
-    if (!task) return '--own-run 只能在 Multica agent run 内使用（没有 MULTICA_TASK_ID，也没有可用的 MULTICA_TASK_ENV_FILE）。';
-    if (!run) return `--own-run：当前任务 ${task} 不在 issue ${issueId} 的运行记录里（multica issue runs ${issueId} --output json），已拒绝发布。`;
-    if (run.squad_id) return '--own-run：本次 run 属于 squad，无法确认不会触发 squad 里的其他 agent，已拒绝发布。';
-    if (a.assigneeType === 'squad') return `issue ${issueId} 的 assignee 是 squad，评论可能触发 squad 里的 agent。${reassign}`;
-    if (a.assigneeType === 'agent' && a.assigneeId !== run.agent_id) return `issue ${issueId} 的 assignee 是另一个 agent，评论会触发它。${reassign}`;
+    if (!task) return { text: '--own-run 只能在 Multica agent run 内使用（没有 MULTICA_TASK_ID，也没有可用的 MULTICA_TASK_ENV_FILE）。', onTarget: false, fix: [] };
+    if (!run) return { text: `--own-run：当前任务 ${task} 不在 issue ${issueId} 的运行记录里（multica issue runs ${issueId} --output json），已拒绝发布。`, onTarget: false, fix: [] };
+    if (run.squad_id) return { text: '--own-run：本次 run 属于 squad，无法确认不会触发 squad 里的其他 agent，已拒绝发布。', onTarget: true, fix: [] };
+    if (a.assigneeType === 'squad') return { text: `issue ${issueId} 的 assignee 是 squad，评论可能触发 squad 里的 agent。`, onTarget: true, fix: [] };
+    if (a.assigneeType === 'agent' && a.assigneeId !== run.agent_id) return { text: `issue ${issueId} 的 assignee 是另一个 agent，评论会触发它。`, onTarget: true, fix: [] };
     others = a.agentSubscribers.filter(s => s.user_id !== run.agent_id);
-  } else {
-    if (a.assigneeType === 'agent') return `issue ${issueId} 的 assignee 是 agent，评论会触发它。${reassign}`;
-    if (a.assigneeType === 'squad') return `issue ${issueId} 的 assignee 是 squad，评论可能触发 squad 里的 agent。${reassign}`;
+  } else if (a.assigneeType === 'agent') {
+    // 实测：agent 被指派或在 issue 上跑过之后会一直是订阅者，把 assignee 换成人之后仍然会被拦
+    const stillSubscribed = a.agentSubscribers.length ? '只把 assignee 换成人还不够：agent 被指派或在 issue 上跑过之后会一直是订阅者，换完还会被拦。' : '';
+    return { text: `issue ${issueId} 的 assignee 是 agent，评论会触发它。${stillSubscribed}`, onTarget: true, fix: [reassignCmd, ...unsubCmds(a.agentSubscribers)] };
+  } else if (a.assigneeType === 'squad') {
+    return { text: `issue ${issueId} 的 assignee 是 squad，评论可能触发 squad 里的 agent。`, onTarget: true, fix: [reassignCmd, ...unsubCmds(a.agentSubscribers)] };
   }
   if (others.length) {
-    return `issue ${issueId} 有 agent 订阅者: ${others.map(x => x.name || x.id || x.user_id).join(', ')}，评论会触发。先确认队友意图，或 \`multica issue subscriber remove ${issueId} --user <agent名>\`。`;
+    const shown = others.map(describe);
+    // --own-run：issue 上的其他订阅不由 run 里的 agent 去动，只给换目标这一条路
+    return { text: `issue ${issueId} 有 agent 订阅者: ${shown.map(x => x.label).join('、')}，评论会触发。`, onTarget: true, fix: ownRun ? [] : shown.map(x => x.cmd) };
   }
   return null;
+}
+// 放进给用户执行的命令里：只含 shell 安全字符时原样写，其余（空格、引号、中文等）用单引号包起来。<…> 是留给用户填的占位符
+function shellArg(s) {
+  if (/^<[^<>\s]*>$/.test(s) || /^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+// 被拒绝时给出走得通的路。命令由这次的参数推出来：去掉指向这个 issue 的参数（--issue、--parent 连同它们的值，--own-run），
+// 换上别的目标。换过的目标先预览，所以一律以 --dry-run 结尾（这次本来就在预览时，它也只是挪到了末尾）
+function waysForward(issueId, fix) {
+  const kept = [];
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--issue' || argv[i] === '--parent') { i++; continue; }
+    if (argv[i] === '--own-run' || argv[i] === '--dry-run') continue;
+    kept.push(argv[i]);
+  }
+  const cmd = (...extra) => ['multica-sync', ...kept, ...extra, '--dry-run'].map(shellArg).join(' ');
+  const retarget = ['       ' + cmd('--issue', '<issue-id>'), '       ' + cmd('--new')];
+  if (!fix.length) {
+    return ['可以这样做（不会触发 agent）：', '  换一个目标：发到一个人认领、没有 agent 订阅的 issue，或者新建一个 issue 专门存：', ...retarget].join('\n');
+  }
+  return [
+    '可以这样做：',
+    '  1. 换一个目标（都不会触发 agent）：发到一个人认领、没有 agent 订阅的 issue，或者新建一个 issue 专门存：',
+    ...retarget,
+    `  2. 一定要发到 ${issueId}：先做完下面这些（会改变别人的自动化，动之前先和相关的人确认），再原样重跑：`,
+    ...fix.map(c => '       ' + c),
+  ].join('\n');
 }
 // 评论触发的 run 只能回复到触发评论（平台规则）。没给 --parent 时，按本次 run 的记录自动带上
 function autoParent(issueId) {
@@ -576,9 +638,9 @@ async function cmdPush(o) {
   const redactTotal = Object.values(redacted.hits).reduce((a, b) => a + b, 0);
   if (redactTotal) info(`⚠ 内容里有 ${redactTotal} 处疑似密钥，已打码（${Object.entries(redacted.hits).map(([k, n]) => `${k} ×${n}`).join('，')}）。如果其中有仍然有效的密钥，请尽快轮换`);
 
-  // 3. 确定 issue
+  // 3. 确定 issue：--issue 指定的 > 当前目录绑定的；--new 是这次新建一个，不看绑定
   const links = loadLinks();
-  let issueId = o.issue || (links[cwdKey()] || {}).issueId;
+  let issueId = o.issue || (o.new ? '' : (links[cwdKey()] || {}).issueId);
   const newTitle = TITLE_PREFIX + (o.title || firstLine(stripTags((realUser || {}).text || ''), 50) || sess.sessionId);
   if (o.dryRun) {
     if (!issueId) info(`🔀 dry-run: 将创建新 issue「${newTitle}」并发布（正式发布需加 --yes）`);
@@ -586,7 +648,8 @@ async function cmdPush(o) {
       info(`🔀 dry-run: 将评论到 issue ${issueId}${o.parent ? `（回复评论 ${o.parent}）` : taskId() ? '（在 Multica agent run 内：评论触发的 run 会自动回复到触发评论）' : ''}`);
       // 预览阶段就把拦截原因摆出来，免得用户确认了才发布失败；这里只做只读检查，不发布
       const why = safetyRefusal(issueId, o.ownRun);
-      info(why ? `⚠ 正式发布会被拒绝：${why}` : '✓ 目标 issue 安全检查通过');
+      // 原因后面跟上走得通的做法，用户（或 agent）不用再自己琢磨下一步
+      info(why ? `⚠ 正式发布会被拒绝：${why.text}${why.onTarget ? `\n${waysForward(issueId, why.fix)}` : ''}` : '✓ 目标 issue 安全检查通过');
     }
     info('\n--- 预览 ---\n' + previewOf(md));
     return;
@@ -598,7 +661,7 @@ async function cmdPush(o) {
         const ok = await confirm(`将创建新 issue「${newTitle}」并发布，继续? [y/N] `);
         if (!ok) { info('已取消，未创建任何内容。'); return; }
       } else {
-        die('未指定 --issue 且当前目录未 link，将新建 issue 并发布。非交互环境请加 --yes（先 --dry-run 预览并让用户确认），或先 multica-sync link <issue-id>。');
+        die(`${o.new ? '--new 是新建 issue 并发布' : '未指定 --issue 且当前目录未 link，将新建 issue 并发布'}。非交互环境请加 --yes（先 --dry-run 预览并让用户确认），或先 multica-sync link <issue-id>。`);
       }
     }
     issueId = createIssue(newTitle, o.project);
@@ -606,7 +669,7 @@ async function cmdPush(o) {
     info(`🆕 已创建 issue ${issueId}（无 assignee、无订阅者 → 评论不会触发 agent）`);
   } else {
     const why = safetyRefusal(issueId, o.ownRun);
-    if (why) die(why);
+    if (why) die(`没有发布：${why.text}${why.onTarget ? `\n\n${waysForward(issueId, why.fix)}` : ''}`);
     info(`🎯 目标 issue ${issueId} 安全检查通过${o.ownRun ? '（--own-run：记录到本次 run 自己的 issue）' : ''}`);
   }
   if (!o.parent) {
@@ -677,7 +740,7 @@ function cmdInit() {
 
 // ---------- 参数解析 ----------
 const COMMANDS = ['push', 'sessions', 'status', 'link', 'unlink', 'init'];
-const BOOL_FLAGS = new Set(['summary-only', 'no-tool-results', 'inline', 'dry-run', 'yes', 'latest', 'all', 'own-run']);
+const BOOL_FLAGS = new Set(['summary-only', 'no-tool-results', 'inline', 'dry-run', 'yes', 'latest', 'all', 'own-run', 'new']);
 const VALUE_FLAGS = new Set(['tool', 'session', 'file', 'issue', 'parent', 'title', 'project', 'tool-result-chars', 'limit']);
 const FLAG_MAP = { 'summary-only': 'summaryOnly', 'no-tool-results': 'noToolResults', 'tool-result-chars': 'toolResultChars', 'dry-run': 'dryRun', 'own-run': 'ownRun' };
 
@@ -704,6 +767,10 @@ function parseArgs(argv) {
   // 位置参数只有 link <issue-id> 用；其余命令收到位置参数多半是漏写了 --file / --session，不能静默忽略
   if (cmd !== 'link' && opts._.length) die(`未知参数: ${opts._[0]}（--help 查看用法；文件用 --file，会话用 --session）`);
   if (opts.tool && !['auto', 'claude', 'zcode'].includes(opts.tool)) die(`--tool 只支持 auto|claude|zcode，收到: ${opts.tool}`);
+  // --new 是"这次新建一个 issue 发布"，和"发到哪个已有 issue"的参数互斥
+  const pointsToExisting = { issue: '--issue 指向的是已有的 issue', parent: '--parent 是已有 issue 上的评论', ownRun: '--own-run 是记录到本次 run 自己的 issue' };
+  const clash = Object.keys(pointsToExisting).find(k => opts.new && opts[k]);
+  if (clash) die(`--new 和 --${clash.replace(/[A-Z]/g, c => '-' + c.toLowerCase())} 不能同时用：--new 是新建一个 issue 发布，${pointsToExisting[clash]}`);
   return { cmd, opts };
 }
 
@@ -716,6 +783,7 @@ function usage(topic) {
   --latest           多候选时显式取最新（发布前先用 --dry-run 核对"首个请求"）
   --tool auto|claude|zcode
   --issue <id>       目标 issue（缺省用当前目录 link 的 issue，否则新建）
+  --new              这次新建一个 issue 发布，不看当前目录的绑定（不能和 --issue / --parent / --own-run 同用）
   --parent <cid>     回复到指定评论线程。在 Multica agent run 内会按本次 run 自动带上
   --title <t>        新建 issue 的标题（自动加 [sync] 前缀）
   --project <id>     新建 issue 归属项目
@@ -731,7 +799,7 @@ function usage(topic) {
   info(`multica-sync v${VERSION} — 同步本地 AI 会话/聊天记录到 Multica（纯记录，不触发 agent）
 
 用法:
-  multica-sync push [--session ID | --file PATH | --latest] [--issue ID] [--parent COMMENT-ID]
+  multica-sync push [--session ID | --file PATH | --latest] [--issue ID | --new] [--parent COMMENT-ID]
                      [--title T] [--project ID] [--summary-only] [--no-tool-results]
                      [--tool-result-chars N] [--inline] [--own-run] [--dry-run] [--yes]
   multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode]   列出本地会话（id + 首句预览）

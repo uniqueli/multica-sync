@@ -83,9 +83,14 @@ const isCall = (c, ...prefix) => prefix.every((p, i) => c.args[i] === p);
 const comments = (sb) => sb.calls().filter(c => isCall(c, 'issue', 'comment', 'add'));
 const stateDir = (sb) => path.join(sb.home, '.multica-sync');
 // 目录绑定：从 v0.2.0 起就是 ~/.multica-sync/links.json，结构没变
-function linkOf(sb) {
+const linkOf = (sb) => {
   const f = path.join(stateDir(sb), 'links.json');
   return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8'))[sb.cwd] : undefined;
+};
+// 当前目录已经绑定了一个 issue
+function bind(sb, issueId) {
+  fs.mkdirSync(stateDir(sb), { recursive: true });
+  fs.writeFileSync(path.join(stateDir(sb), 'links.json'), JSON.stringify({ [sb.cwd]: { issueId, tool: 'file', updatedAt: '2026-11-17T06:37:07.892Z' } }));
 }
 // ~/.multica-sync 下任何文件里都不该再出现这个目录（换个文件名也逃不掉）
 function stateMentionsCwd(sb) {
@@ -183,6 +188,165 @@ test('拒绝向有 agent 订阅者的 issue 发布', (t) => {
   assert.equal(comments(sb).length, 0);
 });
 
+test('被 agent 订阅者拦下时显示 agent 的名字，并给出可直接执行的取消订阅命令', (t) => {
+  // 订阅者记录里只有 user_id。只给一串 id 的话，人不知道是哪个 agent；--user <名字> 是模糊匹配，
+  // 名字里还可能有空格和特殊字符，所以命令用 --user-id（精确匹配），名字跟在后面给人看
+  const sb = sandbox(t);
+  sb.state({
+    reply: {
+      'issue get': issueGet('member', MEMBER),
+      'issue subscriber list': [sub('member', MEMBER), sub('agent', AGENT), sub('agent', OTHER_AGENT)],
+      ['agent get ' + AGENT]: { id: AGENT, name: '牛马' },
+      ['agent get ' + OTHER_AGENT]: { id: OTHER_AGENT, name: '小 马`二号' },
+    },
+  });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  const [summary, ...rest] = r.stderr.trim().split('\n');
+  assert.match(summary, /^✗ 没有发布：issue ISSUE-1 有 agent 订阅者: 牛马、小 马`二号，评论会触发。$/);
+  assert.deepEqual(rest.filter(l => l.includes('subscriber remove')), [
+    `       multica issue subscriber remove ISSUE-1 --user-id ${AGENT}   # 牛马`,
+    `       multica issue subscriber remove ISSUE-1 --user-id ${OTHER_AGENT}   # 小 马\`二号`,
+  ]);
+  // 只按 id 查订阅者里出现的 agent
+  assert.deepEqual(sb.calls().filter(c => isCall(c, 'agent', 'get')).map(c => c.args[2]).sort(), [AGENT, OTHER_AGENT].sort());
+  assert.equal(comments(sb).length, 0);
+});
+
+test('查不到 agent 名字时显示 id，取消订阅命令照样能用', (t) => {
+  const sb = sandbox(t);
+  sb.state({ fail: ['agent get'], reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('agent', AGENT)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /^✗ 没有发布：issue ISSUE-1 有 agent 订阅者: agent-0001，评论会触发。/);
+  assert.ok(r.stderr.includes(`       multica issue subscriber remove ISSUE-1 --user-id ${AGENT}\n`), r.stderr);
+  assert.doesNotMatch(r.stderr, /#/);
+  assert.equal(comments(sb).length, 0);
+});
+
+test('按 id 查到的不是这个 agent 时，不用它返回的名字', (t) => {
+  const sb = sandbox(t);
+  sb.state({
+    reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('agent', AGENT)], 'agent get': { id: OTHER_AGENT, name: '别的 agent' } },
+  });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /^✗ 没有发布：issue ISSUE-1 有 agent 订阅者: agent-0001，评论会触发。/);
+  assert.doesNotMatch(r.stderr, /别的 agent/);
+});
+
+// ---------- 被拒绝之后怎么办 ----------
+
+test('被拒绝时列出走得通的做法：换一个目标（含新建 issue），或者先做完几件事再发', (t) => {
+  // 只给原因的话，人（和 agent）不知道下一步能做什么。做法里的命令由这次的参数推出来，原样就能跑
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('agent', AGENT)], 'agent get': { id: AGENT, name: '牛马' } } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.equal(r.stderr, [
+    '✗ 没有发布：issue ISSUE-1 有 agent 订阅者: 牛马，评论会触发。',
+    '',
+    '可以这样做：',
+    '  1. 换一个目标（都不会触发 agent）：发到一个人认领、没有 agent 订阅的 issue，或者新建一个 issue 专门存：',
+    '       multica-sync push --file note.md --issue <issue-id> --dry-run',
+    '       multica-sync push --file note.md --new --dry-run',
+    '  2. 一定要发到 ISSUE-1：先做完下面这些（会改变别人的自动化，动之前先和相关的人确认），再原样重跑：',
+    `       multica issue subscriber remove ISSUE-1 --user-id ${AGENT}   # 牛马`,
+    '',
+  ].join('\n'));
+  assert.equal(comments(sb).length, 0);
+});
+
+test('dry-run 的预览里同样列出这些做法', (t) => {
+  const sb = sandbox(t);
+  zcodeSession(sb.home, 'sess_1', '预览用的会话', T0);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('agent', AGENT)] } });
+  const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /会被拒绝[^\n]*\n可以这样做：/);
+  // 列出的命令一律以 --dry-run 结尾：换过的目标先预览
+  assert.match(r.stdout, /       multica-sync push --latest --issue <issue-id> --dry-run\n/);
+  assert.match(r.stdout, /       multica-sync push --latest --new --dry-run\n/);
+  assert.match(r.stdout, /--- 预览 ---/, '原因和做法之后，内容预览照常给出');
+  assert.equal(comments(sb).length, 0);
+});
+
+test('被拒绝的是目录绑定的 issue 时，列出的命令照样能直接用', (t) => {
+  const sb = sandbox(t);
+  bind(sb, 'ISSUE-1');
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('agent', AGENT)] } });
+  const r = sb.run(pushFile(sb));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /       multica-sync push --file note\.md --issue <issue-id> --dry-run\n       multica-sync push --file note\.md --new --dry-run\n  2\./);
+});
+
+test('列出的命令里，带空格或特殊字符的参数加引号', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('agent', AGENT)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--title', "fix: 登录 页"]));
+  assert.match(r.stderr, /multica-sync push --file note\.md --title 'fix: 登录 页' --new --dry-run\n/);
+});
+
+test('assignee 是 agent 时说明只换 assignee 还不够，并把要做的命令都列出来', (t) => {
+  // 实测：agent 被指派或在 issue 上跑过之后会一直是订阅者，把 assignee 换成人之后仍然被拦
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('agent', AGENT), 'issue subscriber list': [sub('agent', AGENT), sub('member', MEMBER)], 'agent get': { id: AGENT, name: '牛马' } } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /^✗ 没有发布：issue ISSUE-1 的 assignee 是 agent，评论会触发它。只把 assignee 换成人还不够[^\n]*\n/);
+  assert.match(r.stderr, new RegExp(`  2\\. 一定要发到 ISSUE-1[^\\n]*\\n       multica issue assign ISSUE-1 --to <你的名字>\\n       multica issue subscriber remove ISSUE-1 --user-id ${AGENT}   # 牛马\\n$`));
+});
+
+test('agent 认领但上面已经没有 agent 订阅者时，只需要把 assignee 换成人', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('agent', AGENT), 'issue subscriber list': [] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /assignee 是 agent/);
+  assert.doesNotMatch(r.stderr, /还会被拦|subscriber remove/);
+  assert.match(r.stderr, /  2\. 一定要发到 ISSUE-1[^\n]*\n       multica issue assign ISSUE-1 --to <你的名字>\n$/);
+});
+
+test('squad 认领的 issue 也一样：换 assignee，并取消 agent 的订阅', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue get': issueGet('squad', 'squad-0001'), 'issue subscriber list': [sub('agent', AGENT)] } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /assignee 是 squad/);
+  assert.match(r.stderr, new RegExp(`       multica issue assign ISSUE-1 --to <你的名字>\\n       multica issue subscriber remove ISSUE-1 --user-id ${AGENT}\\n$`));
+});
+
+test('--own-run 被拒绝时只给换目标的做法，不替人改 issue 上的人和订阅', (t) => {
+  const sb = sandbox(t);
+  sb.state({ reply: {
+    'issue get': issueGet('agent', AGENT),
+    'issue subscriber list': [sub('agent', AGENT), sub('agent', OTHER_AGENT), sub('member', MEMBER)],
+    'issue runs': [ownRun],
+  } });
+  const r = sb.run(pushFile(sb, ['--issue', 'ISSUE-1', '--own-run']), { MULTICA_TASK_ID: 'task-1' });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /^✗ 没有发布：issue ISSUE-1 有 agent 订阅者: agent-0002，评论会触发。\n/);
+  assert.match(r.stderr, /可以这样做（不会触发 agent）：\n  换一个目标[^\n]*\n {7}multica-sync push --file note\.md --issue <issue-id> --dry-run\n {7}multica-sync push --file note\.md --new --dry-run\n$/);
+  // --own-run 只对本次 run 自己的 issue 有效，换目标后不能带着；issue 上的人和订阅不由 run 里的 agent 去改
+  assert.doesNotMatch(r.stderr, /--own-run --dry-run|issue assign|subscriber remove/);
+});
+
+test('参数用错或读不到 issue 时只给原因，不列做法', (t) => {
+  const outside = sandbox(t);
+  outside.state({ reply: { 'issue get': issueGet('agent', AGENT), 'issue subscriber list': [sub('agent', AGENT)] } });
+  const r1 = outside.run(pushFile(outside, ['--issue', 'ISSUE-1', '--own-run']));
+  assert.notEqual(r1.status, 0);
+  assert.match(r1.stderr, /MULTICA_TASK_ID/);
+  assert.doesNotMatch(r1.stderr, /可以这样做/);
+
+  const unreadable = sandbox(t);
+  unreadable.state({ fail: ['issue get'] });
+  const r2 = unreadable.run(pushFile(unreadable, ['--issue', 'ISSUE-1']));
+  assert.notEqual(r2.status, 0);
+  assert.match(r2.stderr, /读取 issue ISSUE-1 失败/);
+  assert.doesNotMatch(r2.stderr, /可以这样做/);
+});
+
 test('订阅者查询失败时拒绝发布', (t) => {
   const sb = sandbox(t);
   sb.state({ fail: ['issue subscriber list'], reply: { 'issue get': issueGet('member', MEMBER) } });
@@ -208,6 +372,8 @@ test('向人力认领、无 agent 订阅者的 issue 正常发布', (t) => {
   assert.equal(r.status, 0, r.stderr);
   assert.equal(comments(sb).length, 1);
   assert.equal(comments(sb)[0].args[3], 'ISSUE-1');
+  // 查 agent 名字只在被拒绝时才需要，正常发布不多调 multica
+  assert.equal(sb.calls().filter(c => isCall(c, 'agent', 'get')).length, 0);
 });
 
 // ---------- 参数严格解析 ----------
@@ -340,13 +506,65 @@ test('发布成功后把目录绑定写进 links.json', (t) => {
 
 test('沿用 v0.2.0 的 links.json 里已有的目录绑定', (t) => {
   const sb = sandbox(t);
-  fs.mkdirSync(stateDir(sb), { recursive: true });
-  fs.writeFileSync(path.join(stateDir(sb), 'links.json'), JSON.stringify({ [sb.cwd]: { issueId: 'ISSUE-OLD', tool: 'file', updatedAt: '2026-11-17T06:37:07.892Z' } }));
+  bind(sb, 'ISSUE-OLD');
   sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
   const r = sb.run(pushFile(sb));
   assert.equal(r.status, 0, r.stderr);
   assert.equal(sb.calls().some(c => isCall(c, 'issue', 'create')), false);
   assert.equal(comments(sb)[0].args[3], 'ISSUE-OLD');
+});
+
+test('--new 不看当前目录的绑定，新建一个 issue 发布', (t) => {
+  // 目录绑定着的 issue 交给了 agent 之后，再同步会被拦；--new 让这份记录去一个新的 issue
+  const sb = sandbox(t);
+  bind(sb, 'ISSUE-OLD');
+  sb.state({ reply: { 'issue create': { id: 'ISSUE-NEW' } } });
+  const r = sb.run(pushFile(sb, ['--new', '--yes']));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb).length, 1);
+  assert.equal(comments(sb)[0].args[3], 'ISSUE-NEW');
+  assert.equal(sb.calls().some(c => isCall(c, 'issue', 'get')), false, '不去读绑定着的旧 issue');
+  // 和其他发布一样：发布成功后当前目录绑定到这次发布的 issue
+  assert.equal(linkOf(sb).issueId, 'ISSUE-NEW');
+});
+
+test('--new 的预览写明将新建 issue，不读旧 issue，也不动绑定', (t) => {
+  const sb = sandbox(t);
+  bind(sb, 'ISSUE-OLD');
+  const r = sb.run(pushFile(sb, ['--new', '--dry-run']));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /将创建新 issue/);
+  assert.equal(sb.calls().length, 0);
+  assert.equal(linkOf(sb).issueId, 'ISSUE-OLD');
+});
+
+test('--new 没有 --yes 时同样拒绝新建', (t) => {
+  const sb = sandbox(t);
+  const r = sb.run(pushFile(sb, ['--new']));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--yes/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('--new 和 --issue、--parent、--own-run 不能同时用', (t) => {
+  for (const other of [['--issue', 'ISSUE-1'], ['--parent', 'comment-1'], ['--own-run']]) {
+    const sb = sandbox(t);
+    const r = sb.run(pushFile(sb, ['--new', '--dry-run', ...other]));
+    assert.notEqual(r.status, 0, `${other.join(' ')}: ${r.stdout}`);
+    assert.match(r.stderr, /--new 和 --/);
+    assert.equal(sb.calls().length, 0);
+  }
+});
+
+test('在 Multica run 内用 --new 新建 issue 发布：不带 --parent，也不写目录绑定', (t) => {
+  // 评论触发的 run 里，触发评论属于原来的 issue，新 issue 上不能回复到它下面
+  const sb = sandbox(t);
+  sb.state({ reply: { 'issue create': { id: 'ISSUE-NEW' }, 'issue runs': [] } });
+  const r = sb.run(pushFile(sb, ['--new', '--yes']), { MULTICA_TASK_ID: 'task-1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(comments(sb)[0].args[3], 'ISSUE-NEW');
+  assert.equal(comments(sb)[0].args.includes('--parent'), false);
+  assert.equal(stateMentionsCwd(sb), false);
 });
 
 test('新建 issue 后发布失败：取消该 issue，且不留目录绑定', (t) => {
@@ -430,6 +648,26 @@ test('链接式提及只留文字，mention:// 目标不会原样发出去', (t)
   assert.match(md, /\[文档\]\(https:\/\/example\.com\/a\)/);
 });
 
+test('头部的“首个请求”里的提及同样被打断', (t) => {
+  // 短会话（≤6000 字符）和 --summary-only 走内联，头部不经 publish 里对摘要的二次清洗，得在渲染时洗干净
+  const first = zUser('@牛马 帮我改登录页，叫上 [@小马](mention://agent/11111111-1111-1111-1111-111111111111)');
+  for (const extra of [[], ['--summary-only']]) {
+    const sb = sandbox(t);
+    writeZcode(sb.home, 'sess_win', [zRecord('sess_win', 0, [first], { text: '好的' })], T0);
+    sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+    const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1', ...extra]);
+    assert.equal(r.status, 0, r.stderr);
+    const md = comments(sb)[0].content['content-file'];
+    assert.match(md, /- 首个请求: @\u200b牛马 帮我改登录页，叫上 @\u200b小马/);
+    assert.doesNotMatch(md, /mention:\/\//);
+  }
+});
+
+test('头部的工具名列表没有多余的空格', (t) => {
+  const md = postedMarkdown(t, [zRecord('sess_win', 0, [zUser('看看')], { toolCalls: [{ id: 'c1', name: 'Bash', input: { command: 'ls' } }] })]);
+  assert.match(md, /- 工具调用: 1 次 \(Bash\)/);
+});
+
 // ---------- 会话发现 ----------
 
 test('zcode 会话首行超过 64KB 时仍能显示首句预览', (t) => {
@@ -451,7 +689,7 @@ test('sessions --all 列出其他项目目录的 claude 会话', (t) => {
 
 test('当前目录路径含句点和下划线时也能找到 claude 会话', (t) => {
   // Multica agent 的工作目录长这样，Claude Code 会把 "." 和 "_" 都编码成 "-"
-  const sb = sandbox(t, ['multica_workspaces_desktop-multica.jiaoyanyun.com', 'jiuzhangaix-1', 'task-7', 'workdir']);
+  const sb = sandbox(t, ['multica_workspaces_desktop-multica.example.com', 'workspace-1', 'task-7', 'workdir']);
   claudeSession(sb.home, sb.cwd, 'c-dot', 'agent run 里的会话', T0);
   const r = sb.run(['push', '--dry-run', '--latest']);
   assert.equal(r.status, 0, r.stderr);
