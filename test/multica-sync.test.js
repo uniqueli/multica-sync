@@ -147,11 +147,28 @@ function writeZcode(home, id, records, mtime) {
   fs.writeFileSync(f, records.map(r => JSON.stringify(r)).join('\n') + '\n');
   fs.utimesSync(f, mtime, mtime);
 }
+// Cursor 的 agent 对话记录（实测 Cursor 3.34.8）：~/.cursor/projects/<目录名>/agent-transcripts/<会话id>/<会话id>.jsonl。
+// 目录名 = cwd 把非字母数字换成 "-"、连续的压成一个、去掉首尾的（wx-feservice1.0 → wx-feservice1-0）。
+// 每行 {"role","message"}：用户输入包在 <timestamp>…</timestamp>\n<user_query>…</user_query> 里，不带 <timestamp> 的
+// user 消息是系统注入的上下文；assistant 消息里是 text 块和 tool_use 块，没有工具结果；另有 {"type":"turn_ended"} 标记
+const cursorDirFor = (home, cwd) => path.join(home, '.cursor', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, ''));
+const cUser = (text, time = 'Wednesday, Dec 9, 2026, 10:38 AM (UTC+8)') => ({ role: 'user', message: { content: [{ type: 'text', text: `<timestamp>${time}</timestamp>\n<user_query>\n${text}\n</user_query>` }] } });
+const cInjected = (text) => ({ role: 'user', message: { content: [{ type: 'text', text }] } });
+const cText = (text) => ({ role: 'assistant', message: { content: [{ type: 'text', text }] } });
+const cTool = (name, input) => ({ role: 'assistant', message: { content: [{ type: 'tool_use', name, input }] } });
+const cEnd = { type: 'turn_ended', status: 'success' };
+function writeCursor(dir, id, records, mtime) {
+  fs.mkdirSync(path.join(dir, id), { recursive: true });
+  const f = path.join(dir, id, id + '.jsonl');
+  fs.writeFileSync(f, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+  fs.utimesSync(f, mtime, mtime);
+}
+const cursorSession = (sb, id, records, mtime) => writeCursor(path.join(cursorDirFor(sb.home, sb.cwd), 'agent-transcripts'), id, records, mtime);
 const NOTICE = '<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n后台任务结束\n</system-reminder>';
-// 把一个 zcode 会话发到安全的人力 issue 上，返回发出去的 markdown
-function postedMarkdown(t, records, env = {}) {
+// 把一个会话发到安全的人力 issue 上，返回发出去的 markdown。as 是会话所属的工具（默认 zcode；'cursor' 是 Cursor 的对话记录）
+function postedMarkdown(t, records, env = {}, as = 'zcode') {
   const sb = sandbox(t);
-  writeZcode(sb.home, 'sess_win', records, T0);
+  if (as === 'cursor') cursorSession(sb, 'sess_win', records, T0); else writeZcode(sb.home, 'sess_win', records, T0);
   sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [sub('member', MEMBER)] } });
   const r = sb.run(['push', '--latest', '--issue', 'ISSUE-1'], env);
   assert.equal(r.status, 0, r.stderr);
@@ -405,7 +422,7 @@ test('缺值的参数直接报错，不调用 multica', (t) => {
 
 test('--tool 取值非法时直接报错', (t) => {
   const sb = sandbox(t);
-  const r = sb.run(pushFile(sb, ['--tool', 'cursor', '--issue', 'ISSUE-1']));
+  const r = sb.run(pushFile(sb, ['--tool', 'windsurf', '--issue', 'ISSUE-1']));
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /--tool/);
   assert.equal(sb.calls().length, 0);
@@ -1266,4 +1283,152 @@ test('任务环境文件已失效时不当作在 run 内', (t) => {
   assert.notEqual(r.status, 0, r.stdout);
   assert.match(r.stderr, /MULTICA_TASK_ID/);
   assert.equal(comments(sb).length, 0);
+});
+
+// ---------- Cursor 的 agent 对话记录 ----------
+// 之前 Cursor 只能走"让 agent 把对话整理成 markdown 再 --file 上传"：发出去的是摘要，工具调用全都不在里面；
+// 把原始记录交给 --file 又会被当成 claude 记录，渲染出一份空文档
+
+test('Cursor 的对话记录：提问、回复、每一次工具调用都在，系统注入的消息不算提问', (t) => {
+  const md = postedMarkdown(t, [
+    cInjected('<available_subagent_types>\n可用的子 agent 类型\n</available_subagent_types>'),
+    cUser('扫描结果空态怎么做'),
+    cTool('Read', { path: 'src/scan.vue' }),
+    cTool('Grep', { pattern: 'scanSummary' }),
+    cText('空态在 ScanPanelEmpty.vue 里。'),
+    cEnd,
+    cUser('再加上补扫页', 'Thursday, Dec 10, 2026, 10:19 AM (UTC+8)'),
+    cTool('Write', { path: 'src/rescan.vue', content: 'x'.repeat(300) }),
+  ], {}, 'cursor');
+  assert.match(md, /\*\*会话同步\*\* · 工具: cursor · 同步于 \d{4}\/\d{1,2}\/\d{1,2}/);
+  // 一份对话常常跨好几天：每次提问带上时间
+  assert.match(md, /### 🧑 用户（12-09 10:38）\n\n扫描结果空态怎么做\n/);
+  assert.match(md, /### 🧑 用户（12-10 10:19）\n\n再加上补扫页\n/);
+  assert.match(md, /### 🤖 Cursor\n\n空态在 ScanPanelEmpty\.vue 里。\n/);
+  assert.match(md, /> 🔧 Read\(\{"path":"src\/scan\.vue"\}\)\n/);
+  assert.match(md, /> 🔧 Grep\(\{"pattern":"scanSummary"\}\)\n/);
+  assert.doesNotMatch(md, /available_subagent_types|turn_ended/);
+  assert.match(md, /- 轮次: 2 次提问 \/ 1 次回复\n- 工具调用: 3 次 \(Read, Grep, Write\)\n- 说明: Cursor 的对话记录里没有工具的输出[^\n]*\n- 首个请求: 扫描结果空态怎么做\n/);
+});
+
+test('Cursor 的提问时间换了一种写法时，提问照常保留，只是不带时间', (t) => {
+  const md = postedMarkdown(t, [cUser('这个按钮改一下', '2026/12/10 10:19'), cText('好的')], {}, 'cursor');
+  assert.match(md, /### 🧑 用户\n\n这个按钮改一下\n/);
+  assert.match(md, /- 轮次: 1 次提问 \/ 1 次回复/);
+});
+
+test('--file 给的是 Cursor 的对话记录时按 Cursor 渲染，不会变成一份空文档', (t) => {
+  const sb = sandbox(t);
+  const f = path.join(sb.cwd, '4f191709-5ebe-4e85-b961-cf020f7ec125.jsonl');
+  // 第一行不是对话（Cursor 会写 turn_ended 这类标记），也要认得出是哪种记录
+  fs.writeFileSync(f, [cEnd, cUser('这个按钮的颜色改一下'), cTool('Read', { path: 'a.vue' }), cText('好的')].map(r => JSON.stringify(r)).join('\n') + '\n');
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(['push', '--file', f, '--issue', 'ISSUE-1']);
+  assert.equal(r.status, 0, r.stderr);
+  const md = comments(sb)[0].content['content-file'];
+  assert.match(md, /工具: cursor · 同步于/);
+  assert.match(md, /- 会话: `4f191709-5ebe-4e85-b961-cf020f7ec125`\n/);
+  assert.match(md, /- 轮次: 1 次提问 \/ 1 次回复\n- 工具调用: 1 次 \(Read\)\n/);
+  assert.match(md, /🔧 Read\(\{"path":"a\.vue"\}\)/);
+});
+
+test('在当前目录能找到 Cursor 的对话记录，--latest 取最近更新的那份', (t) => {
+  const sb = sandbox(t);
+  cursorSession(sb, 'old-1', [cUser('较早的对话')], T0);
+  cursorSession(sb, 'cur-1', [cUser('当前的对话', 'Thursday, Dec 10, 2026, 4:46 PM (UTC+8)'), cText('好的')], new Date(T0.getTime() + HOUR));
+  // 别的项目目录下的对话不在候选里
+  cursorSession({ home: sb.home, cwd: path.join(sb.root, 'other') }, 'other-1', [cUser('别的项目的对话')], T0);
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(['push', '--tool', 'cursor', '--latest', '--issue', 'ISSUE-1']);
+  assert.equal(r.status, 0, r.stderr);
+  const md = comments(sb)[0].content['content-file'];
+  assert.match(md, /工具: cursor · 同步于/);
+  assert.match(md, /- 会话: `cur-1`\n/);
+  assert.match(md, /当前的对话/);
+  assert.doesNotMatch(md, /别的项目的对话|较早的对话/);
+});
+
+test('--tool auto 时 Cursor 的对话记录也在候选里，多个候选时同样要求显式指定', (t) => {
+  const sb = sandbox(t);
+  cursorSession(sb, 'c-1', [cUser('第一份')], T0);
+  cursorSession(sb, 'c-2', [cUser('第二份')], new Date(T0.getTime() + HOUR));
+  const r = sb.run(['push', '--dry-run']);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout, /找到 2 个候选会话/);
+  assert.match(r.stdout, /c-1\s+\[cursor\][^\n]*\n\s+第一份/);
+  assert.equal(sb.calls().length, 0);
+});
+
+test('Cursor 的项目目录名：非字母数字换成 "-"，连续的压成一个，去掉首尾的', (t) => {
+  const sb = sandbox(t, ['wx-feservice1.0', 'my__dir']);
+  cursorSession(sb, 'c-1', [cUser('目录名带句点和下划线')], T0);
+  const r = sb.run(['push', '--tool', 'cursor', '--latest', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /目录名带句点和下划线/);
+});
+
+test('有 CURSOR_CONVERSATION_ID 时选中当前的 Cursor 对话，不取最近更新的那份', (t) => {
+  const sb = sandbox(t);
+  cursorSession(sb, 'cur-9', [cUser('当前这份对话')], T0);
+  cursorSession(sb, 'newer-1', [cUser('同一项目里更晚更新的另一份')], new Date(T0.getTime() + HOUR));
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(['push', '--issue', 'ISSUE-1'], { CURSOR_CONVERSATION_ID: 'cur-9' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /已按环境变量 CURSOR_CONVERSATION_ID 选中当前会话 cur-9/);
+  assert.match(comments(sb)[0].content['content-file'], /当前这份对话/);
+});
+
+test('Cursor 把记录目录放在别处时，按 AGENT_TRANSCRIPTS 找当前对话', (t) => {
+  const sb = sandbox(t);
+  const elsewhere = path.join(sb.root, 'elsewhere', 'agent-transcripts');
+  writeCursor(elsewhere, 'cur-7', [cUser('放在别处的当前对话')], T0);
+  cursorSession(sb, 'local-1', [cUser('项目目录下的另一份')], new Date(T0.getTime() + HOUR));
+  sb.state({ reply: { 'issue get': issueGet('member', MEMBER), 'issue subscriber list': [] } });
+  const r = sb.run(['push', '--issue', 'ISSUE-1'], { CURSOR_CONVERSATION_ID: 'cur-7', AGENT_TRANSCRIPTS: elsewhere });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(comments(sb)[0].content['content-file'], /放在别处的当前对话/);
+});
+
+test('CURSOR_CONVERSATION_ID 指向的对话还没有记录时，提示后按候选继续预览', (t) => {
+  // 对话刚开始时记录可能还没落盘。环境变量和记录文件名的对应关系没有逐一验证过，所以这里不当成致命错误
+  const sb = sandbox(t);
+  cursorSession(sb, 'only-1', [cUser('项目里仅有的一份')], T0);
+  const r = sb.run(['push', '--dry-run'], { CURSOR_CONVERSATION_ID: 'not-on-disk' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /CURSOR_CONVERSATION_ID 指向的对话 not-on-disk 还没有对应的记录/);
+  assert.match(r.stdout, /项目里仅有的一份/);
+});
+
+test('同时有 Cursor 的环境变量和 claude 的会话环境变量时，选中 claude 的当前会话', (t) => {
+  const sb = sandbox(t);
+  claudeSession(sb.home, sb.cwd, 'claude-1', 'claude 的对话', T0);
+  cursorSession(sb, 'c-1', [cUser('Cursor 的对话')], new Date(T0.getTime() + HOUR));
+  const r = sb.run(['push', '--dry-run'], { CLAUDE_SESSION_ID: 'claude-1', CURSOR_CONVERSATION_ID: 'c-1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /已按环境变量 CLAUDE_SESSION_ID 选中当前会话 claude-1/);
+  assert.match(r.stdout, /claude 的对话/);
+});
+
+test('sessions --tool cursor 列出本项目的 Cursor 对话，预览是第一条真实提问', (t) => {
+  const sb = sandbox(t);
+  cursorSession(sb, 'a', [cInjected('<available_subagent_types>\n注入的内容\n</available_subagent_types>'), cUser('第一条真实提问')], T0);
+  cursorSession(sb, 'b', [cUser('另一份对话')], new Date(T0.getTime() + HOUR));
+  const list = sb.run(['sessions', '--tool', 'cursor']);
+  assert.equal(list.status, 0, list.stderr);
+  assert.equal((list.stdout.match(/\[cursor\]/g) || []).length, 2);
+  assert.match(list.stdout, /a\s+\[cursor\][^\n]*\n\s+第一条真实提问/);
+  assert.doesNotMatch(list.stdout, /available_subagent_types/);
+  // 当前的 Cursor 对话有标记
+  const marked = sb.run(['sessions', '--tool', 'cursor'], { CURSOR_CONVERSATION_ID: 'b' });
+  assert.match(marked.stdout, /b\s+\[cursor\][^\n]*← 当前会话/);
+});
+
+test('--session 能指定 Cursor 的对话', (t) => {
+  const sb = sandbox(t);
+  cursorSession(sb, 'a', [cUser('较早的那份')], T0);
+  cursorSession(sb, 'b', [cUser('较晚的那份')], new Date(T0.getTime() + HOUR));
+  const r = sb.run(['push', '--session', 'a', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /工具: cursor ·/);
+  assert.match(r.stdout, /较早的那份/);
 });

@@ -1,6 +1,6 @@
 # multica-sync
 
-把本地 AI 编码会话（Claude Code / ZCode / 任意 markdown / jsonl）同步到 Multica issue，
+把本地 AI 编码会话（Claude Code / ZCode / Cursor / 任意 markdown / jsonl）同步到 Multica issue，
 以**纯记录评论**形式呈现，同步不会触发任何 agent：
 
 1. 向已有 issue 发布前检查 assignee 和订阅者：assignee 是 agent / squad，或挂着 agent 订阅者 → 拒绝，
@@ -30,7 +30,7 @@ multica-sync sessions
 multica-sync push --session <id> --dry-run     # 核对预览里的"首个请求"；目标是已有 issue 时还会给出安全检查结果
 multica-sync push --session <id>               # 同一命令去掉 --dry-run
 
-multica-sync push --file ./chat.md --dry-run   # 同步本地聊天记录（.md 原样；.jsonl 自动识别 claude / zcode）
+multica-sync push --file ./chat.md --dry-run   # 同步本地聊天记录（.md 原样；.jsonl 自动识别 claude / zcode / cursor）
 multica-sync push --file ./chat.md --yes       # 当前目录没绑定 issue 时会新建，非交互环境需 --yes
 multica-sync push --title <标题> --new --yes   # 这次新建一个 issue 发布，不看当前目录绑定的 issue
 
@@ -67,7 +67,7 @@ push 常用参数：`--latest`（多候选时取最新）、`--issue`、`--new`�
 |---|---|---|
 | Claude Code | `/multica-sync` skill（~/.claude/skills/） | 自动读当前会话 jsonl |
 | ZCode | skill（~/.agents/skills/） | 自动读 rollout 会话 |
-| Cursor | 全局规则（~/.cursor/rules/） | 先存 markdown 再 `--file` 上传 |
+| Cursor | 全局规则（~/.cursor/rules/） | 自动读 agent 对话记录（工具调用有，工具输出没有） |
 | 终端 | 直接 `multica-sync` | 同上 |
 
 ## 在 Multica agent run 内记录
@@ -96,6 +96,17 @@ multica issue comment add <issue-id> --content "接上文，继续把 XX 改完"
 
 注意：assign / mention 即触发（消耗额度）；长会话若走了附件形式，评论里写明"读附件完整会话"。
 不触发是默认状态，主动 assign 就是解除——同一机制的两面。
+
+## 1.1.0 的变化
+
+- Cursor 的 agent 对话可以直接同步了。Cursor 把它们保存在本机（`~/.cursor/projects/<项目>/agent-transcripts/`），
+  工具按当前目录找到，每次提问（带时间）、回复、每一次工具调用的名称和参数都在，工具的输出不在（Cursor 不保存）。
+  当前对话是哪一份：有 `CURSOR_CONVERSATION_ID` 时按它选中（Cursor 3.34.8 的程序代码里，agent 执行命令时会带上这个
+  环境变量；这一点没有在 Cursor 里逐一实测，找不到对应记录时工具会提示并退回按候选选择）；没有时取本项目最近更新的对话，
+  靠预览核对
+- 1.0.1 及以前，Cursor 只能走"让 agent 把对话整理成 markdown 再 `--file` 上传"，发出去的是一份摘要，工具调用全都不在里面；
+  把原始记录交给 `--file` 会被当成 Claude Code 的记录，得到一份空文档。现在 `--file` 认得出 Cursor 的记录
+- `--tool` 多了 `cursor`；`sessions` 列出当前项目的 Cursor 对话
 
 ## 1.0.1 的变化
 
@@ -141,6 +152,9 @@ multica issue comment add <issue-id> --content "接上文，继续把 XX 改完"
 
 - 同步是单向的（本地 → Multica）；队友的回复用 `multica issue comment list <id>` 查看
 - 评论会出现在 issue 时间线（markdown 渲染），不是原生 agent run 的流式聊天 UI
+- Cursor 只保存 agent 对话的记录（`~/.cursor/projects/<项目>/agent-transcripts/`）：每次提问、回复、工具调用的名称和参数都在，
+  工具的输出不在。Cursor 的普通聊天和 Tab 不落盘，读不到；这时可以让 Cursor 把对话整理成 markdown，用 `--file` 上传。
+  实测的是 Cursor 3.34.8；别的版本如果记录换了位置，`multica-sync sessions --tool cursor` 会列不出来
 - ZCode 的 rollout 文件只保留会话**最近一段**模型请求（约 64 条消息），长会话只能同步到这部分，评论头部的
   `覆盖范围` 一行会写明范围；文件变大后 ZCode 会重写它，期间可能短暂报 `未找到会话`，稍后重试即可。
   完整对话在 ZCode 自己的数据库里，本工具不读取它。ZCode 的会话目录也不按项目分，`sessions` 列出的是全部 ZCode 会话

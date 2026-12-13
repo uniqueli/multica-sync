@@ -7,7 +7,7 @@
  *                     [--title T] [--project ID] [--summary-only] [--no-tool-results]
  *                     [--tool-result-chars N] [--inline] [--own-run] [--dry-run] [--yes]
  *                     被拒绝（目标 issue 上有 agent）时，输出里会列出走得通的做法
- *   multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode]
+ *   multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode|cursor]
  *   multica-sync status | link <issue-id> | unlink | init | help [push] | version
  */
 'use strict';
@@ -17,7 +17,7 @@ const path = require('path');
 const readline = require('readline');
 const { execFileSync } = require('child_process');
 
-const VERSION = '1.0.1';
+const VERSION = '1.1.0';
 const ZWSP = '\u200b'; // 零宽空格：打断 @mention，防止误触发 agent
 const INLINE_LIMIT = 6000; // 超过则摘要+附件（附件失败自动回退内联）
 const STATE_DIR = path.join(os.homedir(), '.multica-sync');
@@ -95,6 +95,33 @@ function findZcodeSessionFiles(sessionId) {
   if (sessionId) { const hit = files.find(f => path.basename(f).includes(sessionId)); return hit ? [hit] : []; }
   return files;
 }
+// Cursor 的 agent 对话记录（实测 Cursor 3.34.8）：~/.cursor/projects/<目录名>/agent-transcripts/<对话id>/<对话id>.jsonl。
+// 目录名 = cwd 把非字母数字换成 "-"、连续的压成一个、去掉首尾的（Cursor 程序里的编码函数就是这样，wx-feservice1.0 → wx-feservice1-0）。
+// 只有 agent 对话会落盘，Cursor 的普通聊天和 Tab 不在其中
+function cursorProjectDir(cwd) { return path.join(os.homedir(), '.cursor', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '')); }
+// 当前项目目录下的 Cursor 对话（all 为真时是全盘）。按对话 id 找时先看 AGENT_TRANSCRIPTS：agent 执行命令时 Cursor 用它指出记录目录
+function findCursorSessionFiles(sessionId, all) {
+  const dirs = [];
+  if (sessionId && process.env.AGENT_TRANSCRIPTS) dirs.push(process.env.AGENT_TRANSCRIPTS);
+  const projects = path.join(os.homedir(), '.cursor', 'projects');
+  if (fs.existsSync(projects)) {
+    const names = all ? fs.readdirSync(projects) : [path.basename(cursorProjectDir(process.cwd()))];
+    for (const d of names) dirs.push(path.join(projects, d, 'agent-transcripts'));
+  }
+  const out = [];
+  for (const t of dirs) {
+    if (!fs.existsSync(t)) continue;
+    for (const d of fs.readdirSync(t)) {
+      const p = path.join(t, d);
+      // 有的记录直接放在 agent-transcripts 下，文件名是编码过的对话 id
+      if (d.endsWith('.jsonl')) { if (fs.statSync(p).isFile()) out.push(p); continue; }
+      const f = path.join(p, d + '.jsonl');
+      if (fs.existsSync(f)) out.push(f);
+    }
+  }
+  if (sessionId) { const hit = out.find(f => path.basename(f).includes(sessionId)); return hit ? [hit] : []; }
+  return out;
+}
 
 // 只读文件开头找预览：按块读、只解析完整的行、找到即停。
 // zcode 会话的一行是一次请求的完整快照，首行就有几百 KB，按固定字节数截断会解析失败、预览恒为空。
@@ -165,26 +192,48 @@ function zcodePreview(file) {
     return '';
   });
 }
-// ZCode / Claude Code 执行命令时会把当前会话 id 放进环境变量，有它就不用靠预览去猜
+// Cursor 把用户输入包成 <timestamp>…</timestamp>\n<user_query>…</user_query>；不带 <timestamp> 的 user 消息是系统注入的上下文，不算提问。
+// 返回 { time, text }：time 是压成一行的提问时间（认不出的写法时为空）。不是用户输入时返回 null
+function cursorUserText(text) {
+  const t = String(text);
+  const stamped = t.match(/^<timestamp>([^<]*)<\/timestamp>/);
+  if (!stamped) return null;
+  // 实测的写法："Wednesday, Dec 9, 2026, 10:38 AM (UTC+8)" → "12-09 10:38"
+  const MONTHS = { Jan: '01', Feb: '02', Mar: '03', Apr: '04', May: '05', Jun: '06', Jul: '07', Aug: '08', Sep: '09', Oct: '10', Nov: '11', Dec: '12' };
+  const m = stamped[1].match(/[,\s](Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2}), (\d{4}), (\d{1,2}):(\d{2}) (AM|PM)/);
+  const time = m ? `${MONTHS[m[1]]}-${m[2].padStart(2, '0')} ${String((Number(m[4]) % 12) + (m[6] === 'PM' ? 12 : 0)).padStart(2, '0')}:${m[5]}` : '';
+  const body = t.slice(stamped[0].length).replace(/^\s*<user_query>\s*/, '').replace(/\s*<\/user_query>\s*$/, '').trim();
+  return { time, text: body };
+}
+function cursorPreview(file) {
+  return previewFrom(file, (line) => {
+    const d = parseLine(line);
+    if (!d || d.role !== 'user' || !d.message) return '';
+    const u = cursorUserText(zcodeText(d.message.content));
+    return u && u.text ? u.text : '';
+  });
+}
+// ZCode / Claude Code 执行命令时会把当前会话 id 放进环境变量，有它就不用靠预览去猜；Cursor 的是当前对话 id
 function envSession() {
-  for (const name of ['ZCODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID']) {
+  for (const name of ['ZCODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CURSOR_CONVERSATION_ID']) {
     if (process.env[name]) return { name, id: process.env[name] };
   }
   return null;
 }
 function describeSession(c) {
-  const prev = c.tool === 'claude' ? claudePreview(c.f) : zcodePreview(c.f);
+  const prev = c.tool === 'claude' ? claudePreview(c.f) : c.tool === 'cursor' ? cursorPreview(c.f) : zcodePreview(c.f);
   // zcode 的文件名带 model-io- 前缀；列表里显示与预览头部一致的会话 id，它也能直接传给 --session
   const id = path.basename(c.f, '.jsonl').replace(/^model-io-/, '');
   const env = envSession();
   return `${id}  [${c.tool}] ${fs.statSync(c.f).mtime.toLocaleString('zh-CN')}${env && id.includes(env.id) ? '  ← 当前会话' : ''}\n    ${firstLine(prev, 80) || '(最近一段里没有用户提问)'}`;
 }
-// claude（当前项目目录或全盘）+ zcode（全盘），按修改时间倒序
+// claude（当前项目目录或全盘）+ cursor（当前项目目录或全盘）+ zcode（全盘），按修改时间倒序
 function listCandidates(o) {
   const tool = o.tool && o.tool !== 'auto' ? o.tool : null;
   let cands = [];
-  if (tool !== 'zcode') cands = cands.concat(findClaudeSessionFiles(null, o.all).map(f => ({ f, tool: 'claude' })));
-  if (tool !== 'claude') cands = cands.concat(findZcodeSessionFiles(null).map(f => ({ f, tool: 'zcode' })));
+  if (tool !== 'zcode' && tool !== 'cursor') cands = cands.concat(findClaudeSessionFiles(null, o.all).map(f => ({ f, tool: 'claude' })));
+  if (tool !== 'claude' && tool !== 'cursor') cands = cands.concat(findZcodeSessionFiles(null).map(f => ({ f, tool: 'zcode' })));
+  if (tool !== 'zcode' && tool !== 'claude') cands = cands.concat(findCursorSessionFiles(null, o.all).map(f => ({ f, tool: 'cursor' })));
   return cands.sort((a, b) => fs.statSync(b.f).mtimeMs - fs.statSync(a.f).mtimeMs);
 }
 function pickSession(o) {
@@ -193,14 +242,23 @@ function pickSession(o) {
   const wanted = o.session ? { id: o.session } : (o.latest ? null : envSession());
   if (wanted) {
     let hit = null;
-    if (tool !== 'zcode') { const a = findClaudeSessionFiles(wanted.id, true); if (a.length) hit = { f: a[0], tool: 'claude' }; }
-    if (!hit && tool !== 'claude') { const b = findZcodeSessionFiles(wanted.id); if (b.length) hit = { f: b[0], tool: 'zcode' }; }
+    if (wanted.name === 'CURSOR_CONVERSATION_ID') {
+      const c = findCursorSessionFiles(wanted.id, true);
+      if (c.length) hit = { f: c[0], tool: 'cursor' };
+    } else {
+      if (tool !== 'zcode' && tool !== 'cursor') { const a = findClaudeSessionFiles(wanted.id, true); if (a.length) hit = { f: a[0], tool: 'claude' }; }
+      if (!hit && tool !== 'claude' && tool !== 'cursor') { const b = findZcodeSessionFiles(wanted.id); if (b.length) hit = { f: b[0], tool: 'zcode' }; }
+      if (!hit && tool !== 'claude' && tool !== 'zcode') { const c = findCursorSessionFiles(wanted.id, true); if (c.length) hit = { f: c[0], tool: 'cursor' }; }
+    }
     if (hit) {
       if (wanted.name) info(`🔎 已按环境变量 ${wanted.name} 选中当前会话 ${wanted.id}`);
       return hit;
     }
-    if (o.session) die(`未找到会话 ${o.session}（claude 全盘 + zcode 全盘）`);
-    if (wanted.name && zcodeRolloutFiles().some(f => path.basename(f).includes(wanted.id))) {
+    if (o.session) die(`未找到会话 ${o.session}（claude、cursor 全盘 + zcode 全盘）`);
+    if (wanted.name === 'CURSOR_CONVERSATION_ID') {
+      // 环境变量和记录文件名的对应关系没有逐一验证过，对话刚开始时记录也可能还没落盘：说清楚，再按候选选，靠预览核对
+      info(`ℹ 环境变量 ${wanted.name} 指向的对话 ${wanted.id} 还没有对应的记录（对话刚开始时可能还没落盘）。下面按候选选择，发布前请核对预览`);
+    } else if (wanted.name && zcodeRolloutFiles().some(f => path.basename(f).includes(wanted.id))) {
       // 被派来代做同步的子 agent 也带着会话环境变量，但值是它自己的会话：明说，再退回按候选选择
       info(`ℹ 环境变量 ${wanted.name} 指向的是子 agent 会话（${wanted.id}），它不是同步对象；请用 --session 指定要同步的会话，或按候选列表选择`);
     } else {
@@ -351,6 +409,40 @@ function renderZcode(file) {
   }
   return { tool: 'zcode', turns, sessionId, coverage };
 }
+// Cursor 的记录一行是一条消息，文件顺序就是对话顺序。只保存了工具调用的名称和参数，没有工具的输出
+function renderCursor(file) {
+  const turns = [];
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const d = parseLine(line);
+    if (!d || !d.message) continue;
+    const blocks = Array.isArray(d.message.content) ? d.message.content : (typeof d.message.content === 'string' ? [{ type: 'text', text: d.message.content }] : []);
+    if (d.role === 'user') {
+      const u = cursorUserText(zcodeText(blocks));
+      if (u && u.text) turns.push({ role: 'user', text: u.text, time: u.time });
+    } else if (d.role === 'assistant') {
+      for (const b of blocks) {
+        if (b && b.type === 'text' && (b.text || '').trim()) turns.push({ role: 'assistant', text: b.text.trim() });
+        if (b && b.type === 'tool_use') turns.push({ role: 'tool', text: `🔧 ${b.name}(${firstLine(JSON.stringify(b.input || {}), 80)})` });
+      }
+    }
+  }
+  return { tool: 'cursor', turns, sessionId: path.basename(file, '.jsonl'), note: 'Cursor 的对话记录里没有工具的输出（只保存了每次调用的名称和参数）' };
+}
+// 一行会话记录属于哪种工具：zcode（type 是 model_io，或带 request）、Cursor 的 agent 对话（顶层是 role + message）、
+// 其余按 Claude Code。从文件开头往下找第一条认得出的记录：这两种文件的开头都可能先放几行标记。
+// 找不到认得出的记录时返回 ''，调用方沿用旧逻辑按 Claude Code 处理
+function jsonlFormat(file) {
+  return previewFrom(file, (line) => {
+    const d = parseLine(line);
+    if (!d) return '';
+    if (d.type === 'model_io' || d.request) return 'zcode';
+    if (d.role && d.message) return 'cursor';
+    if (d.type === 'user' || d.type === 'assistant') return 'claude';
+    return '';
+  });
+}
+const TOOL_LABELS = { zcode: 'ZCode', claude: 'Claude', cursor: 'Cursor' };
+const renderBy = (tool, file) => (tool === 'zcode' ? renderZcode : tool === 'cursor' ? renderCursor : renderClaude)(file);
 function formatResult(t, chars) {
   if (t.isError) {
     const body = String(t.result || '(无输出)').slice(0, 2000);
@@ -369,6 +461,7 @@ function renderMarkdown(sess, { summaryOnly, toolResults = true, toolResultChars
     `- 会话: \`${sess.sessionId}\``,
     `- 轮次: ${users.length} 次提问 / ${sess.turns.filter(t => t.role === 'assistant').length} 次回复`,
     tools.length ? `- 工具调用: ${tools.length} 次 (${toolNames.slice(0, 6).join(', ')}${toolNames.length > 6 ? '…' : ''})` : '',
+    sess.note ? `- 说明: ${sess.note}` : undefined,
     // 头部也会把第一条提问复述一遍：短会话和 --summary-only 是把头部原样发出去的，这里的提及同样要打断
     `- 首个请求: ${firstLine(cleanMentions(stripTags(users[0] && users[0].text)), 80) || '(空)'}`,
     sess.coverage ? `- 覆盖范围: ${sess.coverage}（会话文件只保留最近一段，更早的内容${sess.turns.some(t => t.role === 'summary') ? '见“上下文摘要”' : '不在其中'}）` : '',
@@ -376,9 +469,10 @@ function renderMarkdown(sess, { summaryOnly, toolResults = true, toolResultChars
   ].filter(x => x !== undefined).join('\n');
   if (summaryOnly) return head + '\n*(仅摘要模式，未附完整会话)*\n';
   const body = sess.turns.map(t => {
-    if (t.role === 'user') return `\n### 🧑 用户\n\n${t.text}\n`;
+    // Cursor 的记录带每次提问的时间，一份对话常常跨好几天
+    if (t.role === 'user') return `\n### 🧑 用户${t.time ? `（${t.time}）` : ''}\n\n${t.text}\n`;
     if (t.role === 'summary') return `\n### 📎 上下文摘要\n\n*（上下文被压缩时由系统生成，概括了此前的对话）*\n\n${t.text}\n`;
-    if (t.role === 'assistant') return `\n### 🤖 ${sess.tool === 'zcode' ? 'ZCode' : 'Claude'}\n\n${t.text}\n`;
+    if (t.role === 'assistant') return `\n### 🤖 ${TOOL_LABELS[sess.tool] || sess.tool}\n\n${t.text}\n`;
     let out = `\n> ${t.text}\n`;
     if (toolResults && t.result !== undefined) out += formatResult(t, toolResultChars);
     return out;
@@ -617,13 +711,12 @@ async function cmdPush(o) {
       sess = { tool: 'file', turns: [], sessionId: path.basename(f), raw: fs.readFileSync(f, 'utf8') };
     } else if (f.endsWith('.jsonl')) {
       const first = fs.readFileSync(f, 'utf8').split('\n')[0];
-      const d = parseLine(first);
-      if (!d) die('无法识别的 jsonl 格式: ' + f);
-      sess = (d.type === 'model_io' || d.request) ? renderZcode(f) : renderClaude(f);
+      if (!parseLine(first)) die('无法识别的 jsonl 格式: ' + f);
+      sess = renderBy(jsonlFormat(f) || 'claude', f);
     } else die('--file 仅支持 .md / .markdown / .jsonl');
   } else {
     const c = pickSession(o);
-    sess = c.tool === 'claude' ? renderClaude(c.f) : renderZcode(c.f);
+    sess = renderBy(c.tool, c.f);
   }
 
   // 2. 渲染，然后给疑似密钥打码（预览和发布用的是同一份内容）
@@ -703,7 +796,7 @@ function cmdSessions(o) {
   if (!(limit > 0)) die('--limit 需要一个正整数');
   const items = listCandidates(o);
   if (!items.length) die(`没有找到会话。${o.all ? '' : '换个项目目录运行，或加 --all 全盘扫描。'}`);
-  info(`共 ${items.length} 个会话（${o.all ? '全盘' : '当前目录 claude + zcode 全部'}），按时间倒序前 ${Math.min(limit, items.length)} 个:\n`);
+  info(`共 ${items.length} 个会话（${o.all ? '全盘' : '当前目录的 claude、cursor 对话，和全部 zcode 会话'}），按时间倒序前 ${Math.min(limit, items.length)} 个:\n`);
   for (const c of items.slice(0, limit)) info(describeSession(c));
   info('\n同步某一个: multica-sync push --session <上面的 id> --dry-run   # 先预览，确认是当前会话再发布');
 }
@@ -766,7 +859,7 @@ function parseArgs(argv) {
   }
   // 位置参数只有 link <issue-id> 用；其余命令收到位置参数多半是漏写了 --file / --session，不能静默忽略
   if (cmd !== 'link' && opts._.length) die(`未知参数: ${opts._[0]}（--help 查看用法；文件用 --file，会话用 --session）`);
-  if (opts.tool && !['auto', 'claude', 'zcode'].includes(opts.tool)) die(`--tool 只支持 auto|claude|zcode，收到: ${opts.tool}`);
+  if (opts.tool && !['auto', 'claude', 'zcode', 'cursor'].includes(opts.tool)) die(`--tool 只支持 auto|claude|zcode|cursor，收到: ${opts.tool}`);
   // --new 是"这次新建一个 issue 发布"，和"发到哪个已有 issue"的参数互斥
   const pointsToExisting = { issue: '--issue 指向的是已有的 issue', parent: '--parent 是已有 issue 上的评论', ownRun: '--own-run 是记录到本次 run 自己的 issue' };
   const clash = Object.keys(pointsToExisting).find(k => opts.new && opts[k]);
@@ -778,10 +871,10 @@ function usage(topic) {
   if (topic === 'push') {
     info(`multica-sync push — 同步会话/文件到 Multica issue
 
-  --session <id>     指定会话 id（文件名前缀匹配；claude 全盘 + zcode 全盘）
-  --file <path>      上传本地聊天记录文件（.md 直接同步；.jsonl 自动识别 claude/zcode 格式）
+  --session <id>     指定会话 id（文件名前缀匹配；claude、cursor 全盘 + zcode 全盘）
+  --file <path>      上传本地聊天记录文件（.md 直接同步；.jsonl 自动识别 claude/zcode/cursor 格式）
   --latest           多候选时显式取最新（发布前先用 --dry-run 核对"首个请求"）
-  --tool auto|claude|zcode
+  --tool auto|claude|zcode|cursor   cursor 是 Cursor 的 agent 对话记录（只有名称和参数，没有工具输出）
   --issue <id>       目标 issue（缺省用当前目录 link 的 issue，否则新建）
   --new              这次新建一个 issue 发布，不看当前目录的绑定（不能和 --issue / --parent / --own-run 同用）
   --parent <cid>     回复到指定评论线程。在 Multica agent run 内会按本次 run 自动带上
@@ -802,7 +895,7 @@ function usage(topic) {
   multica-sync push [--session ID | --file PATH | --latest] [--issue ID | --new] [--parent COMMENT-ID]
                      [--title T] [--project ID] [--summary-only] [--no-tool-results]
                      [--tool-result-chars N] [--inline] [--own-run] [--dry-run] [--yes]
-  multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode]   列出本地会话（id + 首句预览）
+  multica-sync sessions [--limit N] [--all] [--tool auto|claude|zcode|cursor]   列出本地会话（id + 首句预览）
   multica-sync status                          查看当前目录关联状态
   multica-sync link <issue-id>                 手动关联 issue
   multica-sync unlink                          解除关联

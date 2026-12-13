@@ -28,7 +28,7 @@ description: >-
 ```bash
 multica-sync push --issue <issue-id> --dry-run                       # 用户指定了 issue
 multica-sync push --title <一句话主题> --dry-run                       # 没指定：发到当前目录已绑定的 issue，没绑定就用这个标题新建
-multica-sync push --file ./chat记录.md --issue <issue-id> --dry-run    # 同步本地聊天记录文件：.md 原样发，.jsonl 自动识别 claude / zcode 格式
+multica-sync push --file ./chat记录.md --issue <issue-id> --dry-run    # 同步本地聊天记录文件：.md 原样发，.jsonl 自动识别 claude / zcode / cursor 格式
 ```
 
 预览给出内容的开头和结尾。核对三处，前两处不过就别发布：
@@ -93,7 +93,7 @@ issue 上有别的 agent 时工具会拒绝。
 
 `--latest` 多候选时取最新的一个 · `--new` 这次新建一个 issue 发布，不看当前目录的绑定 · `--summary-only` 只发摘要 ·
 `--no-tool-results` 不带工具输出（默认带）· `--tool-result-chars N` 工具输出截断长度（默认 300）· `--inline` 强制全文内联 ·
-`--title` `--project` 新建 issue 的标题（自动加 `[sync]` 前缀）和归属项目 · `--tool auto|claude|zcode` 限定会话来源
+`--title` `--project` 新建 issue 的标题（自动加 `[sync]` 前缀）和归属项目 · `--tool auto|claude|zcode|cursor` 限定会话来源
 （`push` 和 `sessions` 都可用）。
 6000 字符以内内联发布，更长走"摘要 + 附件"，附件失败自动降级为内联全文。
 
